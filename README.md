@@ -20,8 +20,17 @@ A 7B model (~15 GB) costs about **$0.05 per month** to keep.
 
 **1. Install the tools**
 
+AWS CLI ([official guide](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html)):
+
 ```sh
-brew install terraform awscli
+curl -fsSL https://awscli.amazonaws.com/v2/install.sh | bash
+```
+
+Terraform ([official guide](https://developer.hashicorp.com/terraform/tutorials/aws-get-started/install-cli)):
+
+```sh
+brew tap hashicorp/tap
+brew install hashicorp/tap/terraform
 ```
 
 **2. Log in to AWS**

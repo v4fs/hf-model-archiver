@@ -286,10 +286,17 @@ def download_size(model, patterns):
 
 def preflight():
     step("Checking your setup")
-    missing = [(tool, hint) for tool, hint in (("terraform", "brew install terraform"),
-                                              ("aws", "brew install awscli")) if not shutil.which(tool)]
+    install_hints = {
+        "terraform": ("brew tap hashicorp/tap && brew install hashicorp/tap/terraform",
+                      "https://developer.hashicorp.com/terraform/tutorials/aws-get-started/install-cli"),
+        "aws": ("curl -fsSL https://awscli.amazonaws.com/v2/install.sh | bash",
+                "https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html"),
+    }
+    missing = [tool for tool in install_hints if not shutil.which(tool)]
     if missing:
-        die("Missing tools:\n" + "\n".join("      %s  ->  install with: %s" % m for m in missing))
+        die("Missing tools:\n" + "\n".join(
+            "      %s  ->  install with:  %s\n%s(guide: %s)" % (tool, install_hints[tool][0], " " * 12,
+                                                             install_hints[tool][1]) for tool in missing))
 
     r = run(["aws", "sts", "get-caller-identity", "--output", "json"], check=False)
     if r.returncode != 0:
