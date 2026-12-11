@@ -41,13 +41,13 @@ variable "hf_token_ssm_parameter" {
 }
 
 variable "storage_class" {
-  description = "S3 storage class for archived weights: GLACIER (Flexible Retrieval), DEEP_ARCHIVE (cheapest, 12-48h restore) or GLACIER_IR (instant retrieval)."
+  description = "S3 storage class for archived weights: GLACIER (Flexible Retrieval), DEEP_ARCHIVE (cheapest, 12-48h restore), GLACIER_IR (instant retrieval) or STANDARD (regular S3, no Glacier)."
   type        = string
   default     = "GLACIER"
 
   validation {
-    condition     = contains(["GLACIER", "DEEP_ARCHIVE", "GLACIER_IR"], var.storage_class)
-    error_message = "storage_class must be GLACIER, DEEP_ARCHIVE or GLACIER_IR."
+    condition     = contains(["GLACIER", "DEEP_ARCHIVE", "GLACIER_IR", "STANDARD"], var.storage_class)
+    error_message = "storage_class must be GLACIER, DEEP_ARCHIVE, GLACIER_IR or STANDARD."
   }
 }
 

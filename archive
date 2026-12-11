@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Archive Hugging Face model weights to S3 Glacier, interactively.
+"""Archive Hugging Face model weights to S3 (Glacier or Standard), interactively.
 
   ./archive            choose models and run an archive job
   ./archive status     show what is archived; follow a job that is still running
@@ -46,6 +46,7 @@ STORAGE_CLASSES = [
     ("GLACIER", "Glacier Flexible Retrieval", 0.0036, "restore takes 3-5 h (or minutes, paid); 90-day minimum"),
     ("DEEP_ARCHIVE", "Glacier Deep Archive", 0.00099, "cheapest; restore takes ~12 h; 180-day minimum"),
     ("GLACIER_IR", "Glacier Instant Retrieval", 0.004, "download any time, no restore; 90-day minimum"),
+    ("STANDARD", "S3 Standard (not Glacier)", 0.023, "priciest; download any time, no restore, no minimum"),
 ]
 
 
@@ -548,7 +549,7 @@ def teardown(ask_first=True):
 # ------------------------------------------------------------------ commands
 
 def cmd_run():
-    print(bold("\nHugging Face -> S3 Glacier archiver"))
+    print(bold("\nHugging Face -> S3 archiver"))
     account = preflight()
     region = account["region"]
     aws = Aws(region)

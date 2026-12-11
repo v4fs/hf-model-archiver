@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download Hugging Face model snapshots and archive them to S3 in a Glacier storage class.
+"""Download Hugging Face model snapshots and archive them to S3 in the chosen storage class.
 
 Layout in the bucket:
     s3://<bucket>/<org>/<model>/<commit-sha>/<files...>

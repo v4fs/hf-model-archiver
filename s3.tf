@@ -1,5 +1,5 @@
-# Archive bucket. Objects are uploaded directly in the Glacier storage class
-# chosen by var.storage_class; small manifest files stay in STANDARD.
+# Archive bucket. Objects are uploaded directly in the storage class chosen by
+# var.storage_class (a Glacier class or STANDARD); small manifest files stay in STANDARD.
 
 resource "aws_s3_bucket" "archive" {
   bucket_prefix = "${var.name}-"

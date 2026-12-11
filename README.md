@@ -1,7 +1,8 @@
 # Hugging Face Model Archiver
 
 **Saves copies of Hugging Face models in your own AWS account, in cheap long-term storage
-(S3 Glacier).** You run one command, answer a few questions, and the tool does the rest.
+(S3 Glacier, or regular S3 if you prefer).** You run one command, answer a few questions, and
+the tool does the rest.
 
 ```mermaid
 flowchart LR
@@ -159,7 +160,8 @@ aws s3api list-objects-v2 --bucket "$B" --prefix "$P" --query 'Contents[].Key' -
 aws s3 cp --recursive --force-glacier-transfer "s3://$B/$P" ./restored/
 ```
 
-If you picked **Glacier Instant Retrieval**, skip step 1. If you picked **Deep Archive**, step 1
+If you picked **Glacier Instant Retrieval** or **S3 Standard**, skip step 1 (and drop
+`--force-glacier-transfer`). If you picked **Deep Archive**, step 1
 takes about 12 hours.
 
 ---
@@ -219,7 +221,7 @@ s3://hf-archive-xxxx/
 ├── Qwen/Qwen2.5-0.5B-Instruct/
 │   └── 7ae557604adf.../            ← exact Hugging Face version (commit)
 │       ├── _manifest.json          ← list of files with sizes + SHA-256 (not frozen, readable anytime)
-│       ├── model.safetensors       ← frozen (Glacier)
+│       ├── model.safetensors       ← frozen (Glacier) or plain S3 Standard
 │       └── config.json, tokenizer.json, ...
 └── _logs/                          ← log of every run
 ```
@@ -236,6 +238,7 @@ s3://hf-archive-xxxx/
 | Glacier Flexible Retrieval (default) | ~$0.0036 | 3–5 h (minutes if you pay for expedited) | 90 days |
 | Glacier Deep Archive | ~$0.00099 | ~12 h | 180 days |
 | Glacier Instant Retrieval | ~$0.004 | immediately | 90 days |
+| S3 Standard (not Glacier) | ~$0.023 | immediately | none |
 
 The temporary server costs about $0.03/hour while it exists. Downloading from Hugging Face into
 AWS is free. Prices are for us-east-1.

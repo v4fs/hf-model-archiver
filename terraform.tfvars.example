@@ -1,7 +1,7 @@
 region         = "us-east-1"
 instance_type  = "t3.small"
 root_volume_gb = 100       # must fit the single largest model
-storage_class  = "GLACIER" # or "DEEP_ARCHIVE" (cheapest) / "GLACIER_IR"
+storage_class  = "GLACIER" # or "DEEP_ARCHIVE" (cheapest) / "GLACIER_IR" / "STANDARD"
 
 hf_models = [
   # Whole repo at the current "main" commit
