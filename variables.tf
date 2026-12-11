@@ -23,9 +23,26 @@ variable "create_instance" {
 }
 
 variable "instance_type" {
-  description = "EC2 instance type. Downloading/uploading is network-bound, so a small instance is fine."
+  description = "EC2 instance type (x86_64). The job is network-bound: t3.small is cheapest per hour, c6in.large is much faster for big models. ./archive offers both."
   type        = string
   default     = "t3.small"
+}
+
+variable "availability_zone" {
+  description = "Availability zone for the instance (its default subnet is used). Must offer instance_type. Null = any default subnet. ./archive picks one."
+  type        = string
+  default     = null
+}
+
+variable "root_volume_throughput" {
+  description = "gp3 disk throughput in MB/s (125-750). 125 is included in the disk price; more costs extra but speeds up big jobs."
+  type        = number
+  default     = 125
+
+  validation {
+    condition     = var.root_volume_throughput >= 125 && var.root_volume_throughput <= 750
+    error_message = "root_volume_throughput must be between 125 and 750 MB/s."
+  }
 }
 
 variable "root_volume_gb" {

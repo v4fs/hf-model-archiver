@@ -10,6 +10,7 @@ Needs: python3, terraform, aws CLI with working credentials. No pip packages.
 import concurrent.futures
 import fnmatch
 import getpass
+import glob
 import json
 import math
 import os
@@ -31,13 +32,10 @@ LOG_DIR = ROOT / ".archive-logs"
 TOKEN_PARAM = "/hf-archive/hf_token"
 HF_URL = "https://huggingface.co"
 USER_AGENT = "hf-archive/1.0"
-INSTANCE_TYPE = "t3.small"
-INSTANCE_HOURLY = 0.0208  # t3.small on-demand, us-east-1
 POLL_SECONDS = 20
 
 # Terraform state lives in S3 (bucket per account+region), not in this folder.
 BACKEND_FILE = ROOT / "backend.hcl"
-LOCAL_STATE = ROOT / "terraform.tfstate"
 STATE_KEY = "hf-archive/terraform.tfstate"
 MIN_TERRAFORM = (1, 11)  # S3 backend locking without DynamoDB (use_lockfile)
 
@@ -46,6 +44,17 @@ WEIGHTS_PATTERNS = [
     "*.safetensors", "*.json", "tokenizer*", "*.model", "*.tiktoken", "*.txt",
     "*.jinja", "*.py", "*.md", "LICENSE*", "NOTICE*", "USE_POLICY*",
 ]
+
+# Temporary server choices (us-east-1 on-demand prices). "MB/s" is the rough rate a job sustains
+# for download and again for upload; t3.small drops to its network baseline after a short burst.
+SERVERS = [
+    # (type, $/hour, MB/s, disk throughput MB/s, note)
+    ("t3.small", 0.0208, 15, 125, "cheapest per hour; ~0.13 Gbit/s sustained network"),
+    ("c6in.large", 0.1134, 150, 500, "fast network (~3 Gbit/s) and a faster disk"),
+]
+GP3_GB_MONTH = 0.08
+GP3_MBPS_MONTH = 0.04  # per MB/s of disk throughput above the included 125
+SETUP_HOURS = 0.1
 
 STORAGE_CLASSES = [
     # (S3 class, label, $/GB-month in us-east-1, retrieval note)
@@ -115,6 +124,10 @@ def size_str(n):
 
 def money(dollars):
     return "<$0.01" if dollars < 0.01 else "$%.2f" % dollars
+
+
+def about_money(dollars):
+    return money(dollars) if dollars < 0.01 else "~" + money(dollars)
 
 
 def count_str(n):
@@ -289,6 +302,43 @@ def download_size(model, patterns):
     return sum(size for name, size in model["files"].items() if matches(name, patterns))
 
 
+def is_gguf(name):
+    return name.lower().endswith(".gguf")
+
+
+def gguf_variants(model):
+    """Group a repo's .gguf files by quantization: [(label, patterns, bytes)], smallest first."""
+    groups = {}
+    for name, size in model["files"].items():
+        if not is_gguf(name):
+            continue
+        if "/" in name:  # Q8_0/model-Q8_0-00001-of-00002.gguf: the folder is the version
+            folder = name.split("/")[0]
+            key, pattern, root = folder, folder + "/", False
+        else:  # model-Q4_K_M.gguf, or shards model-Q8_0-00001-of-00002.gguf
+            key, pattern, root = re.sub(r"-\d{5}-of-\d{5}$", "", name[:-5]), glob.escape(name), True
+        g = groups.setdefault(key, {"patterns": set(), "size": 0, "root": root})
+        g["patterns"].add(pattern)
+        g["size"] += size
+    # Drop the model name all versions share: "Qwen4-35B-A3B-Q4_K_M" -> "Q4_K_M".
+    stems = [k for k, g in groups.items() if g["root"] and not k.lower().startswith("mmproj")]
+    prefix = os.path.commonprefix(stems) if len(stems) > 1 else ""
+    prefix = prefix[:max(prefix.rfind("-"), prefix.rfind(".")) + 1]
+    variants = []
+    for key, g in groups.items():
+        label = key[len(prefix):] if g["root"] and prefix and key.startswith(prefix) else key
+        variants.append((label or key, sorted(g["patterns"]), g["size"]))
+    return sorted(variants, key=lambda v: (v[2], v[0]))
+
+
+def duration_str(hours):
+    if hours < 1:
+        return "%d min" % max(5, round(hours * 60 / 5) * 5)
+    if hours < 48:
+        return ("%.1f h" if hours < 10 else "%.0f h") % hours
+    return "%.1f days" % (hours / 24)
+
+
 # ------------------------------------------------------------------ steps
 
 def preflight():
@@ -409,44 +459,14 @@ def write_backend_file(bucket, account):
         'allowed_account_ids = ["%s"]\n' % (bucket, STATE_KEY, account["region"], account["id"]))
 
 
-def local_state_resources():
-    try:
-        return json.loads(LOCAL_STATE.read_text()).get("resources") or []
-    except (OSError, ValueError):
-        return []
-
-
 def setup_backend(aws, account):
-    """Point Terraform at the state in S3, moving an older local state file there once."""
+    """Point Terraform at its state in S3, creating the state bucket on first use."""
     bucket = state_bucket_name(account)
     ensure_state_bucket(aws, bucket, account["partition"])
     write_backend_file(bucket, account)
-    init = ["init", "-backend-config=" + BACKEND_FILE.name]
-    remote_exists = lambda: aws("s3api", "head-object", "--bucket", bucket, "--key", STATE_KEY,
-                                check=False) is not None
     if not (ROOT / ".terraform" / "providers").exists():
         info("Preparing Terraform (first run downloads the AWS provider)...")
-
-    backup = LOCAL_STATE.with_name("terraform.tfstate.pre-s3")
-    if local_state_resources():
-        if remote_exists():
-            die("There is Terraform state both in this folder (terraform.tfstate) and in\n"
-                "    s3://%s/%s. Not overwriting either.\n"
-                "    If the S3 one is right, move terraform.tfstate away and run ./archive again."
-                % (bucket, STATE_KEY))
-        info("Moving the Terraform state from this folder to s3://%s/%s (one time)..." % (bucket, STATE_KEY))
-        # Copy first: after migrating, Terraform empties terraform.tfstate.
-        shutil.copy2(str(LOCAL_STATE), str(backup))
-        terraform(init + ["-migrate-state", "-force-copy"], "Moving the Terraform state to S3")
-        if not remote_exists():
-            die("The state did not arrive in s3://%s/%s; a copy of it is in %s."
-                % (bucket, STATE_KEY, backup.name))
-        LOCAL_STATE.unlink()
-        info(green("ok ") + "state moved; the old local copy is kept as %s (safe to delete)" % backup.name)
-    else:
-        if LOCAL_STATE.exists():  # empty leftover with no resources; would only confuse terraform init
-            LOCAL_STATE.unlink()
-        terraform(init, "terraform init")
+    terraform(["init", "-backend-config=" + BACKEND_FILE.name], "terraform init")
 
 
 def connect_saved_backend():
@@ -457,8 +477,7 @@ def connect_saved_backend():
     account = caller_account()
     check_same_account(saved, account)
     account["region"] = saved["region"]
-    if (LOCAL_STATE.exists() or not BACKEND_FILE.exists()
-            or not (ROOT / ".terraform" / "terraform.tfstate").exists()):
+    if not BACKEND_FILE.exists() or not (ROOT / ".terraform" / "terraform.tfstate").exists():
         check_terraform_version()
         setup_backend(Aws(saved["region"]), account)
     return saved
@@ -562,7 +581,7 @@ def pick_models(hf):
             size = download_size(m, WEIGHTS_PATTERNS if weights else None)
             tags = []
             if not weights:
-                tags.append("no safetensors")
+                tags.append("GGUF" if any(is_gguf(f) for f in m["files"]) else "no safetensors")
             if m["gated"]:
                 tags.append("gated")
             if m["id"] in chosen:
@@ -575,17 +594,96 @@ def pick_models(hf):
 
 
 def pick_files(models):
-    weights_total = sum(download_size(m, patterns_for(m, "weights")) for m in models)
-    all_total = sum(download_size(m, None) for m in models)
-    if weights_total == all_total:
-        return "all"
-    step("Which files?")
-    info("1. Weights (.safetensors) + config, tokenizer, license   %10s   (recommended)" % size_str(weights_total))
-    info("2. Everything in the repo (also .bin / .gguf / onnx copies) %8s" % size_str(all_total))
-    no_st = [m["id"] for m in models if not has_safetensors(m)]
-    if no_st:
-        info(dim("(%s: no .safetensors, so all files are kept either way)" % ", ".join(no_st)))
-    return "all" if ask("choose 1 or 2", "1") == "2" else "weights"
+    """Ask which files to keep. Returns {repo_id: allow_patterns, or None for everything}."""
+    with_weights = [m for m in models if has_safetensors(m)]  # the only ones this question is about
+    weights_total = sum(download_size(m, WEIGHTS_PATTERNS) for m in with_weights)
+    all_total = sum(download_size(m, None) for m in with_weights)
+    mode = "all"
+    if weights_total != all_total:
+        step("Which files?")
+        info("1. Weights (.safetensors) + config, tokenizer, license   %10s   (recommended)" % size_str(weights_total))
+        info("2. Everything in the repo (also .bin / .gguf / onnx copies) %8s" % size_str(all_total))
+        no_st = [m["id"] for m in models if not has_safetensors(m)]
+        if no_st:
+            info(dim("(%s: no .safetensors, so this choice does not apply)" % ", ".join(no_st)))
+        mode = "all" if ask("choose 1 or 2", "1") == "2" else "weights"
+    chosen = {}
+    for m in models:
+        patterns = patterns_for(m, mode)
+        if patterns is None and len(gguf_variants(m)) > 1:
+            patterns = pick_gguf(m)
+        chosen[m["id"]] = patterns
+    return chosen
+
+
+def pick_gguf(model):
+    """Ask which GGUF quantizations to keep. Returns allow_patterns (None = everything)."""
+    variants = gguf_variants(model)
+    step("%s: which GGUF versions?" % model["id"])
+    info("Each one is the whole model at a different quantization: smaller = lower quality.")
+    info(dim("Q4_K_M is a common pick, Q8_0 is close to the original, BF16/F16 are not quantized."))
+    width = max(len(v[0]) for v in variants)
+    for i, (label, _, size) in enumerate(variants, 1):
+        info("%2d. %-*s %10s" % (i, width, label, size_str(size)))
+    while True:
+        # No default: Enter on "all" is how a 1 TB job happens by accident.
+        answer = ask("numbers, e.g. 3,5, or all (%s)" % size_str(download_size(model, None)))
+        if answer.lower() == "all":
+            return None
+        picked = parse_numbers(answer, len(variants))
+        if picked:
+            break
+        warn("Pick at least one, or type all.")
+    # Keep every non-GGUF file (README, license, config: small) plus the chosen versions.
+    patterns = [glob.escape(name) for name in model["files"] if not is_gguf(name)]
+    for i in picked:
+        patterns += variants[i - 1][1]
+    info(green("ok ") + "%s  (%s)" % (", ".join(variants[i - 1][0] for i in picked),
+                                     size_str(download_size(model, patterns))))
+    return patterns
+
+
+def default_subnet_zones(aws):
+    zones = aws("ec2", "describe-subnets", "--filters", "Name=default-for-az,Values=true",
+                "--query", "Subnets[].AvailabilityZone") or []
+    if not zones:
+        die("This region has no default VPC subnets, which the archive server uses.\n"
+            "    Create them with:  aws ec2 create-default-vpc --region %s" % aws.region)
+    return set(zones)
+
+
+def server_options(aws, total_bytes, disk_gb):
+    """Server types offered in a zone with a default subnet, with rough time and cost for this job."""
+    zones = default_subnet_zones(aws)
+    options = []
+    for itype, hourly, mbps, disk_mbps, note in SERVERS:
+        offered = aws("ec2", "describe-instance-type-offerings", "--location-type", "availability-zone",
+                      "--filters", "Name=instance-type,Values=" + itype,
+                      "--query", "InstanceTypeOfferings[].Location", check=False) or []
+        usable = sorted(zones.intersection(offered))
+        if not usable:
+            continue
+        hours = SETUP_HOURS + 2 * total_bytes / (mbps * 1e6) / 3600  # download, then upload
+        rate = hourly + disk_gb * GP3_GB_MONTH / 730 + (disk_mbps - 125) * GP3_MBPS_MONTH / 730
+        options.append({"type": itype, "zone": usable[0], "throughput": disk_mbps, "note": note,
+                        "hours": hours, "rate": rate, "cost": hours * rate})
+    if not options:
+        die("None of %s is available in %s." % (", ".join(s[0] for s in SERVERS), aws.region))
+    return options
+
+
+def pick_server(options):
+    best = min(range(len(options)), key=lambda i: options[i]["cost"])
+    if len(options) == 1:
+        return options[0]
+    step("Server")
+    info("A temporary server copies the files. Its disk is billed by the hour, so for big jobs")
+    info("the faster server usually costs less overall. Times are rough estimates.")
+    for i, o in enumerate(options, 1):
+        info("%d. %-10s ~$%.3f/hour   about %-9s %-7s in total   %s" % (
+            i, o["type"], o["rate"], duration_str(o["hours"]), about_money(o["cost"]), dim(o["note"])))
+    choice = parse_numbers(ask("choose", str(best + 1)), len(options))
+    return options[(choice[0] if choice else best + 1) - 1]
 
 
 def pick_storage(total_bytes, current):
@@ -600,12 +698,23 @@ def pick_storage(total_bytes, current):
     return STORAGE_CLASSES[(choice[0] if choice else default) - 1]
 
 
+def result_key(run_id):
+    return "_logs/%s.result.json" % run_id
+
+
 def manifest_key(job):
     return "%s/%s/_manifest.json" % (job["repo_id"], job["revision"])
 
 
-def is_archived(aws, bucket, job):
-    return bucket and aws("s3api", "head-object", "--bucket", bucket, "--key", manifest_key(job), check=False) is not None
+def archived_files(aws, bucket, job):
+    """Paths already in the archive of this model version (from its manifest); empty if none."""
+    if not bucket:
+        return set()
+    text = aws("s3", "cp", "s3://%s/%s" % (bucket, manifest_key(job)), "-", check=False, raw=True)
+    try:
+        return {f["path"] for f in json.loads(text or "")["files"]}
+    except (ValueError, KeyError, TypeError):
+        return set()
 
 
 def instance_state(aws, instance_id):
@@ -647,15 +756,23 @@ def watch(aws, bucket, instance_id, run_id):
         sys.exit(0)
 
 
-def report(aws, bucket, jobs):
+def report(aws, bucket, run_id):
+    """Show the per-model outcome the server wrote at the end of the job; returns the number failed."""
     step("Result")
+    text = aws("s3", "cp", "s3://%s/%s" % (bucket, result_key(run_id)), "-", check=False, raw=True)
+    try:
+        results = json.loads(text or "")["models"]
+    except (ValueError, KeyError, TypeError):
+        info(red("x  ") + "the job did not finish, so nothing from it is confirmed.")
+        info("   Its log: aws s3 cp s3://%s/_logs/%s.log -" % (bucket, run_id))
+        return 1
     failed = 0
-    for job in jobs:
-        if is_archived(aws, bucket, job):
-            info(green("ok ") + "%s  ->  s3://%s/%s/%s/" % (job["repo_id"], bucket, job["repo_id"], job["revision"]))
+    for r in results:
+        if r["ok"]:
+            info(green("ok ") + "%s  ->  s3://%s/%s/" % (r["repo_id"], bucket, r["prefix"]))
         else:
             failed += 1
-            info(red("x  ") + "%s  not archived (see the log above)" % job["repo_id"])
+            info(red("x  ") + "%s  %s" % (r["repo_id"], r["error"]))
     return failed
 
 
@@ -663,10 +780,12 @@ def teardown(ask_first=True):
     if not tf_has_instance():
         info("No instance to remove.")
         return
-    if ask_first and not confirm("Remove the EC2 instance now? The archive stays in S3."):
-        info("Kept. Remove it later with %s (its disk costs a little while it exists)." % bold("./archive teardown"))
-        return
     values = load_vars()
+    if ask_first and not confirm("Remove the EC2 instance now? The archive stays in S3."):
+        disk_gb = values.get("root_volume_gb", 0)
+        info("Kept. Remove it later with %s; even stopped, its %d GB disk costs about %s/day."
+             % (bold("./archive teardown"), disk_gb, money(disk_gb * GP3_GB_MONTH / 30)))
+        return
     values["create_instance"] = False
     save_vars(values)
     info("Removing the instance...")
@@ -693,36 +812,44 @@ def cmd_run():
             return
 
     models = pick_models(hf)
-    mode = pick_files(models)
+    file_choice = pick_files(models)
 
     jobs = []
     for m in models:
-        patterns = patterns_for(m, mode)
-        jobs.append({"repo_id": m["id"], "revision": m["sha"], "allow_patterns": patterns,
-                     "size": download_size(m, patterns)})
-    for job in jobs:
-        job["done"] = is_archived(aws, bucket, job)
+        job = {"repo_id": m["id"], "revision": m["sha"], "allow_patterns": file_choice[m["id"]]}
+        wanted = {n: s for n, s in m["files"].items() if matches(n, job["allow_patterns"])}
+        have = archived_files(aws, bucket, job)
+        missing = {n: s for n, s in wanted.items() if n not in have}
+        job.update(size=sum(missing.values()), done=not missing, adding=bool(have) and bool(missing),
+                   have=len(have))
+        jobs.append(job)
     todo = [j for j in jobs if not j["done"]]
     if not todo:
         step("Nothing to do")
-        info("All selected models are already archived at their current version.")
+        info("All selected files are already archived at the models' current versions.")
         return
 
     total = sum(j["size"] for j in todo)
     storage_class, storage_label, price, _ = pick_storage(total, saved.get("storage_class"))
     largest = max(j["size"] for j in todo)
     disk_gb = max(20, int(math.ceil((largest / 1e9 * 1.1 + 8) / 10.0) * 10))
-    hourly = INSTANCE_HOURLY + disk_gb * 0.08 / 730
+    server = pick_server(server_options(aws, total, disk_gb))
 
     step("Summary")
     width = max(len(j["repo_id"]) for j in jobs)
     for j in jobs:
-        note = dim("already archived, skipped") if j["done"] else dim("@ " + j["revision"][:10])
+        if j["done"]:
+            note = dim("already archived, skipped")
+        elif j["adding"]:
+            note = dim("@ %s, adds to the %d files already archived" % (j["revision"][:10], j["have"]))
+        else:
+            note = dim("@ " + j["revision"][:10])
         info("%-*s %10s   %s" % (width, j["repo_id"], size_str(j["size"]), note))
     info("")
     info("AWS:       " + account_str(account))
     info("Archive:   %s in %s, about %s/month" % (bold(size_str(total)), storage_label, money(total / 1e9 * price)))
-    info("Temporary: %s instance with a %d GB disk, ~$%.3f/hour, removed at the end" % (INSTANCE_TYPE, disk_gb, hourly))
+    info("Temporary: %s server with a %d GB disk, about %s and %s in total, removed at the end"
+         % (server["type"], disk_gb, duration_str(server["hours"]), about_money(server["cost"])))
     if not confirm("Start?"):
         die("Cancelled. Nothing was created.")
 
@@ -734,26 +861,28 @@ def cmd_run():
         "run_id": run_id,
         "storage_class": storage_class,
         "root_volume_gb": disk_gb,
-        "instance_type": INSTANCE_TYPE,
+        "root_volume_throughput": server["throughput"],
+        "instance_type": server["type"],
+        "availability_zone": server["zone"],
         "hf_models": [{"repo_id": j["repo_id"], "revision": j["revision"], "allow_patterns": j["allow_patterns"]}
                       for j in todo],
     })
     save_vars(saved)
 
     step("Creating AWS resources")
-    info("S3 bucket (first run only), permissions and a temporary instance, about 1-2 minutes...")
+    info("S3 bucket (first run only), permissions and a temporary server, about 1-2 minutes...")
     terraform(["apply", "-auto-approve"], "terraform apply")
     outputs = tf_outputs()
     bucket = outputs["bucket"]
     info(green("ok ") + "bucket %s, instance %s" % (bold(bucket), outputs.get("instance_id")))
 
     watch(aws, bucket, outputs.get("instance_id"), run_id)
-    failed = report(aws, bucket, todo)
+    failed = report(aws, bucket, run_id)
     print()
     teardown()
     if failed:
         die("%d model(s) failed. Fix the cause shown in the log and run ./archive again;"
-            " finished models are skipped." % failed)
+            " files already archived are skipped." % failed)
     print(green(bold("\n  Done.")) + " Your weights are in s3://%s/\n" % bucket)
 
 
@@ -788,11 +917,11 @@ def cmd_status():
         info("None (nothing is running).")
         return
     info("%s is %s" % (instance_id, bold(state)))
-    jobs = saved.get("hf_models", [])
+    run_id = saved.get("run_id", "manual")
     if state in ("pending", "running"):
-        watch(aws, bucket, instance_id, saved.get("run_id", "manual"))
-        report(aws, bucket, jobs)
-        print()
+        watch(aws, bucket, instance_id, run_id)
+    report(aws, bucket, run_id)
+    print()
     teardown()
 
 

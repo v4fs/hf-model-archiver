@@ -91,8 +91,13 @@ like `Qwen/Qwen2.5-7B-Instruct`. Press **Enter** on an empty line when you're do
     + Qwen/Qwen2.5-0.5B-Instruct
 ```
 
-**4. Choose options.** Which files to keep (weights only is usually right) and how cheap and slow
-the storage should be. Each option shows its monthly price.
+**4. Choose options.**
+- **Which files.** Weights only is usually right.
+- **Which GGUF versions.** Only asked for GGUF repos, which hold the same model at many
+  quantizations, often hundreds of GB together. Pick the ones you want, e.g. `Q4_K_M`.
+- **Storage class.** How cheap and slow the storage is; each option shows its monthly price.
+- **Server.** `t3.small` is cheapest per hour; `c6in.large` has a much faster network. Each shows
+  a rough time and total cost, and the cheaper one overall is the default.
 
 **5. Confirm.** This is the last screen before anything is created. It shows the account again.
 
@@ -102,16 +107,18 @@ the storage should be. Each option shows its monthly price.
 
     AWS:       111122223333  (user/alex, via default profile)  region us-east-1
     Archive:   1.0 GB in Glacier Flexible Retrieval, about <$0.01/month
-    Temporary: t3.small instance with a 20 GB disk, ~$0.023/hour, removed at the end
+    Temporary: t3.small server with a 20 GB disk, about 10 min and <$0.01 in total, removed at the end
     Start? (Y/n):
 ```
 
-**6. Wait.** Setup takes about 3 minutes, then the server's progress appears every ~20 seconds.
+**6. Wait.** Setup takes about 3 minutes. Then the server's log appears, with a progress line
+every 2 minutes during long downloads and uploads.
 
 ```
 ==> Archiving
     | [..] Qwen/Qwen2.5-0.5B-Instruct@7ae557604adf: downloading
     | [..] Qwen/Qwen2.5-0.5B-Instruct@7ae557604adf: uploading 10 files (1.0 GB) as GLACIER
+    | upload: ../model.safetensors to s3://hf-archive-.../model.safetensors
     | [..] Qwen/Qwen2.5-0.5B-Instruct@7ae557604adf: done -> s3://hf-archive-.../
 ```
 
@@ -133,7 +140,7 @@ with `./archive status`.
 
 | Command | What it does |
 |---|---|
-| `./archive` | Archive more models. Models you already archived are skipped. |
+| `./archive` | Archive more models, or more files of one (e.g. another GGUF version). Files already archived are skipped. |
 | `./archive status` | List what's archived and follow a job that's still running. |
 | `./archive teardown` | Remove the temporary server if it's still there. Never touches the archive. |
 
@@ -205,7 +212,7 @@ sequenceDiagram
 | Resource | Kept? |
 |---|---|
 | **S3 bucket** `hf-archive-…`: private, encrypted, versioned, HTTPS-only | Kept. Terraform cannot delete it while it has files in it. |
-| **EC2 server** `t3.small` in your default VPC: no SSH, no open ports | Only while a job runs |
+| **EC2 server** `t3.small` or `c6in.large` in your default VPC: no SSH, no open ports | Only while a job runs |
 | IAM role (read the token, write to the bucket) and security group (outbound only) | Kept, free |
 | SSM parameter `/hf-archive/hf_token` (encrypted) | Kept until you delete it |
 | **S3 bucket** `hf-archive-tfstate-<account>-<region>`: Terraform's state, private, encrypted, versioned, HTTPS-only | Kept, costs well under a cent |
@@ -230,7 +237,9 @@ s3://hf-archive-xxxx/
 - **Versions are never overwritten.** If the model is updated on Hugging Face and you archive it
   again, the new version gets its own folder.
 - **Removing a model from your list never deletes it from S3.** Deleting is always a manual step.
-- **`_manifest.json` is written last.** If it exists, that model was archived completely.
+- **`_manifest.json` is written last** and lists every archived file of that version. Archiving
+  more files of the same version (another GGUF quantization, say) adds them and rewrites the
+  manifest; if a file's storage class differs from the rest, the manifest says `MIXED`.
 
 ## Storage options
 
@@ -241,8 +250,9 @@ s3://hf-archive-xxxx/
 | Glacier Instant Retrieval | ~$0.004 | immediately | 90 days |
 | S3 Standard (not Glacier) | ~$0.023 | immediately | none |
 
-The temporary server costs about $0.03/hour while it exists. Downloading from Hugging Face into
-AWS is free. Prices are for us-east-1.
+The temporary server costs about $0.02/hour (`t3.small`) or $0.11/hour (`c6in.large`), plus its
+disk at about $0.11/hour per TB, while it exists. Downloading from Hugging Face into AWS is free.
+Prices are for us-east-1.
 
 ## Security
 
@@ -254,9 +264,7 @@ AWS is free. Prices are for us-east-1.
 - **Terraform's state** (its record of what it created) is kept in its own bucket with the same
   protections, so it survives losing this folder, and a lock file stops two runs clashing. It
   holds resource IDs and settings but no secrets: the token is only read by the server at run
-  time, and Terraform knows just the parameter's name. Versions from before this was added kept
-  the state in `terraform.tfstate` here; the tool moves it to S3 once, and leaves the old file as
-  `terraform.tfstate.pre-s3`.
+  time, and Terraform knows just the parameter's name.
 
 ## Troubleshooting
 
@@ -267,10 +275,11 @@ AWS is free. Prices are for us-east-1.
 | `… is gated and your token has no access yet` | Open the link shown, accept the license, add the model again. |
 | `Hugging Face rejected that token` | Create a new token with Read access. |
 | `BOOTSTRAP FAILED` in the log | Server setup failed; the log above it shows why. Run `./archive` again. |
-| A model shows `x not archived` | Its error is in the log above. Run `./archive` again; finished models are skipped. |
+| A model shows `x not archived` | Its error is in the log above. Run `./archive` again; files already archived are skipped. |
 | `No log after 15 minutes` | EC2 console → your instance → Actions → Monitor → Get system log. |
 
-Terraform logs from each run are in `.archive-logs/`.
+Terraform logs from each run are in `.archive-logs/`. The server's log and a per-model result
+(`<run>.log`, `<run>.result.json`) are in the bucket under `_logs/`.
 
 ## Using Terraform directly (advanced)
 

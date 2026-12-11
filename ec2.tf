@@ -18,6 +18,13 @@ data "aws_subnets" "default" {
     name   = "default-for-az"
     values = ["true"]
   }
+  dynamic "filter" {
+    for_each = var.availability_zone == null ? [] : [var.availability_zone]
+    content {
+      name   = "availability-zone"
+      values = [filter.value]
+    }
+  }
 }
 
 # ---------------------------------------------------------------- IAM
@@ -102,6 +109,7 @@ locals {
     archive_py         = file("${path.module}/scripts/archive.py")
     config_json = jsonencode({
       bucket        = aws_s3_bucket.archive.id
+      result_key    = "_logs/${var.run_id}.result.json"
       region        = var.region
       storage_class = var.storage_class
       models        = var.hf_models
@@ -120,7 +128,8 @@ resource "aws_instance" "archiver" {
   associate_public_ip_address          = true # default VPC has no NAT; needed for outbound internet
   instance_initiated_shutdown_behavior = "stop"
 
-  user_data                   = local.user_data
+  # Gzipped (cloud-init unpacks it) to stay well under EC2's 16 KB user-data limit.
+  user_data_base64            = base64gzip(local.user_data)
   user_data_replace_on_change = true # changing hf_models or run_id re-creates the instance and re-runs the job
 
   metadata_options {
@@ -131,6 +140,7 @@ resource "aws_instance" "archiver" {
   root_block_device {
     volume_type           = "gp3"
     volume_size           = var.root_volume_gb
+    throughput            = var.root_volume_throughput
     encrypted             = true
     delete_on_termination = true
   }
