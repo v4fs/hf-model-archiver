@@ -1,0 +1,9 @@
+# Only needed if you run Terraform by hand; ./archive writes backend.hcl for you.
+# Copy to backend.hcl, fill in, then: terraform init -backend-config=backend.hcl
+# No credentials go here: Terraform uses your normal AWS login.
+bucket              = "hf-archive-tfstate-111122223333-us-east-1" # create it first (private, versioned)
+key                 = "hf-archive/terraform.tfstate"
+region              = "us-east-1"
+encrypt             = true
+use_lockfile        = true
+allowed_account_ids = ["111122223333"]

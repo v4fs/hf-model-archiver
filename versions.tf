@@ -1,5 +1,9 @@
 terraform {
-  required_version = ">= 1.5"
+  required_version = ">= 1.11" # S3 backend locking via use_lockfile
+
+  # State lives in S3. The settings (bucket, key, region) are in backend.hcl, which ./archive
+  # writes on first run; by hand: terraform init -backend-config=backend.hcl
+  backend "s3" {}
 
   required_providers {
     aws = {

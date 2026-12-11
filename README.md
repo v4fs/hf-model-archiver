@@ -208,10 +208,11 @@ sequenceDiagram
 | **EC2 server** `t3.small` in your default VPC: no SSH, no open ports | Only while a job runs |
 | IAM role (read the token, write to the bucket) and security group (outbound only) | Kept, free |
 | SSM parameter `/hf-archive/hf_token` (encrypted) | Kept until you delete it |
+| **S3 bucket** `hf-archive-tfstate-<account>-<region>`: Terraform's state, private, encrypted, versioned, HTTPS-only | Kept, costs well under a cent |
 
 Nothing about your account is in the code. The tool uses whatever AWS login is active. On the
-first run it remembers the account and region in `archive.auto.tfvars.json`, which is local and
-not committed. From then on, both the tool and Terraform refuse to run if you're logged in to a
+first run it remembers the account and region in `archive.auto.tfvars.json` and `backend.hcl`,
+which are local and not committed. From then on, both the tool and Terraform refuse to run if you're logged in to a
 different account.
 
 ## How your files are stored
@@ -250,6 +251,12 @@ AWS is free. Prices are for us-east-1.
 - **The server** has no SSH and no open inbound ports, and only exists during a run.
 - **The bucket** is private, blocks public access, accepts only encrypted connections and keeps
   old versions of every file.
+- **Terraform's state** (its record of what it created) is kept in its own bucket with the same
+  protections, so it survives losing this folder, and a lock file stops two runs clashing. It
+  holds resource IDs and settings but no secrets: the token is only read by the server at run
+  time, and Terraform knows just the parameter's name. Versions from before this was added kept
+  the state in `terraform.tfstate` here; the tool moves it to S3 once, and leaves the old file as
+  `terraform.tfstate.pre-s3`.
 
 ## Troubleshooting
 
@@ -267,14 +274,15 @@ Terraform logs from each run are in `.archive-logs/`.
 
 ## Using Terraform directly (advanced)
 
-The tool only writes `archive.auto.tfvars.json` and runs Terraform, so you can do the same steps
-by hand:
+The tool only writes `archive.auto.tfvars.json` and `backend.hcl` (plus a state bucket on first
+run) and runs Terraform, so you can do the same steps by hand:
 
 ```sh
 read -rs HF_TOKEN && aws ssm put-parameter --region us-east-1 \
   --name /hf-archive/hf_token --type SecureString --value "$HF_TOKEN" --overwrite; unset HF_TOKEN
 cp terraform.tfvars.example terraform.tfvars      # list your models
-terraform init && terraform apply
+cp backend.hcl.example backend.hcl                # where the state goes (bucket must exist)
+terraform init -backend-config=backend.hcl && terraform apply
 terraform apply -var create_instance=false        # remove the server afterwards
 ```
 

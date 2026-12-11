@@ -35,6 +35,12 @@ INSTANCE_TYPE = "t3.small"
 INSTANCE_HOURLY = 0.0208  # t3.small on-demand, us-east-1
 POLL_SECONDS = 20
 
+# Terraform state lives in S3 (bucket per account+region), not in this folder.
+BACKEND_FILE = ROOT / "backend.hcl"
+LOCAL_STATE = ROOT / "terraform.tfstate"
+STATE_KEY = "hf-archive/terraform.tfstate"
+MIN_TERRAFORM = (1, 11)  # S3 backend locking without DynamoDB (use_lockfile)
+
 # "Weights + what you need to load them" preset. Same glob semantics as scripts/archive.py.
 WEIGHTS_PATTERNS = [
     "*.safetensors", "*.json", "tokenizer*", "*.model", "*.tiktoken", "*.txt",
@@ -299,26 +305,10 @@ def preflight():
             "      %s  ->  install with:  %s\n%s(guide: %s)" % (tool, install_hints[tool][0], " " * 12,
                                                              install_hints[tool][1]) for tool in missing))
 
-    r = run(["aws", "sts", "get-caller-identity", "--output", "json"], check=False)
-    if r.returncode != 0:
-        last = (r.stderr.strip().splitlines() or ["unknown error"])[-1]
-        die("AWS credentials are not working:\n      %s\n"
-            "    Set them up with `aws configure` (or `aws sso login`) and run ./archive again." % last)
-    identity = json.loads(r.stdout)
-
-    account = {
-        "id": identity["Account"],
-        "who": identity["Arn"].split(":")[-1],
-        "source": ("profile " + os.environ["AWS_PROFILE"] if os.environ.get("AWS_PROFILE")
-                   else "environment variables" if os.environ.get("AWS_ACCESS_KEY_ID")
-                   else "default profile"),
-    }
-
+    check_terraform_version()
+    account = caller_account()
     saved = load_vars()
-    if saved.get("aws_account_id") and saved["aws_account_id"] != account["id"]:
-        die("This folder's archive lives in AWS account %s, but you are logged in to %s.\n"
-            "    Switch credentials (e.g. export AWS_PROFILE=...) and run ./archive again."
-            % (saved["aws_account_id"], account["id"]))
+    check_same_account(saved, account)
     if saved.get("region"):
         region = saved["region"]
     else:
@@ -330,10 +320,146 @@ def preflight():
     if not confirm("Use this account?"):
         die("Cancelled. Switch credentials (e.g. export AWS_PROFILE=...) and run ./archive again.")
 
-    if not (ROOT / ".terraform").exists():
-        info("Preparing Terraform (first run downloads the AWS provider)...")
-    terraform(["init"], "terraform init")
+    setup_backend(Aws(region), account)
     return account
+
+
+def caller_account():
+    r = run(["aws", "sts", "get-caller-identity", "--output", "json"], check=False)
+    if r.returncode != 0:
+        last = (r.stderr.strip().splitlines() or ["unknown error"])[-1]
+        die("AWS credentials are not working:\n      %s\n"
+            "    Set them up with `aws configure` (or `aws sso login`) and run ./archive again." % last)
+    identity = json.loads(r.stdout)
+    return {
+        "id": identity["Account"],
+        "partition": identity["Arn"].split(":")[1],
+        "who": identity["Arn"].split(":")[-1],
+        "source": ("profile " + os.environ["AWS_PROFILE"] if os.environ.get("AWS_PROFILE")
+                   else "environment variables" if os.environ.get("AWS_ACCESS_KEY_ID")
+                   else "default profile"),
+    }
+
+
+def check_same_account(saved, account):
+    if saved.get("aws_account_id") and saved["aws_account_id"] != account["id"]:
+        die("This folder's archive lives in AWS account %s, but you are logged in to %s.\n"
+            "    Switch credentials (e.g. export AWS_PROFILE=...) and run ./archive again."
+            % (saved["aws_account_id"], account["id"]))
+
+
+def check_terraform_version():
+    r = run(["terraform", "version", "-json"], check=False)
+    try:
+        version = json.loads(r.stdout)["terraform_version"]
+        parts = tuple(int(x) for x in re.findall(r"\d+", version)[:2])
+    except (ValueError, KeyError):
+        return  # let terraform itself complain if something is off
+    if parts < MIN_TERRAFORM:
+        die("Terraform %s is too old; %d.%d or newer is needed (state locking in S3).\n"
+            "    Upgrade with:  brew upgrade hashicorp/tap/terraform" % ((version,) + MIN_TERRAFORM))
+
+
+# ------------------------------------------------------------------ Terraform state in S3
+
+def state_bucket_name(account):
+    return "hf-archive-tfstate-%s-%s" % (account["id"], account["region"])
+
+
+def ensure_state_bucket(aws, bucket, partition):
+    """Create (once) a private, encrypted, versioned, HTTPS-only bucket for the Terraform state."""
+    exists = run(["aws", "s3api", "head-bucket", "--bucket", bucket, "--region", aws.region],
+                 check=False).returncode == 0
+    if exists and aws("s3api", "get-bucket-policy", "--bucket", bucket, check=False):
+        return  # fully set up: the policy is applied last
+    if not exists:
+        info("Creating bucket %s for the Terraform state (one time)..." % bold(bucket))
+        args = ["s3api", "create-bucket", "--bucket", bucket]
+        if aws.region != "us-east-1":
+            args += ["--create-bucket-configuration", "LocationConstraint=" + aws.region]
+        aws(*args)
+    aws("s3api", "put-public-access-block", "--bucket", bucket, "--public-access-block-configuration",
+        "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true")
+    aws("s3api", "put-bucket-ownership-controls", "--bucket", bucket,
+        "--ownership-controls", json.dumps({"Rules": [{"ObjectOwnership": "BucketOwnerEnforced"}]}))
+    aws("s3api", "put-bucket-encryption", "--bucket", bucket, "--server-side-encryption-configuration",
+        json.dumps({"Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]}))
+    aws("s3api", "put-bucket-versioning", "--bucket", bucket, "--versioning-configuration", "Status=Enabled")
+    arn = "arn:%s:s3:::%s" % (partition, bucket)
+    aws("s3api", "put-bucket-policy", "--bucket", bucket, "--policy", json.dumps({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Sid": "DenyInsecureTransport", "Effect": "Deny", "Principal": "*", "Action": "s3:*",
+            "Resource": [arn, arn + "/*"],
+            "Condition": {"Bool": {"aws:SecureTransport": "false"}},
+        }],
+    }))
+
+
+def write_backend_file(bucket, account):
+    # Only names and flags: credentials come from your normal AWS login, never from this file.
+    BACKEND_FILE.write_text(
+        "# Written by ./archive: where Terraform keeps its state. Holds no credentials.\n"
+        "# Use it with:  terraform init -backend-config=backend.hcl\n"
+        'bucket              = "%s"\n'
+        'key                 = "%s"\n'
+        'region              = "%s"\n'
+        "encrypt             = true\n"
+        "use_lockfile        = true\n"
+        'allowed_account_ids = ["%s"]\n' % (bucket, STATE_KEY, account["region"], account["id"]))
+
+
+def local_state_resources():
+    try:
+        return json.loads(LOCAL_STATE.read_text()).get("resources") or []
+    except (OSError, ValueError):
+        return []
+
+
+def setup_backend(aws, account):
+    """Point Terraform at the state in S3, moving an older local state file there once."""
+    bucket = state_bucket_name(account)
+    ensure_state_bucket(aws, bucket, account["partition"])
+    write_backend_file(bucket, account)
+    init = ["init", "-backend-config=" + BACKEND_FILE.name]
+    remote_exists = lambda: aws("s3api", "head-object", "--bucket", bucket, "--key", STATE_KEY,
+                                check=False) is not None
+    if not (ROOT / ".terraform" / "providers").exists():
+        info("Preparing Terraform (first run downloads the AWS provider)...")
+
+    backup = LOCAL_STATE.with_name("terraform.tfstate.pre-s3")
+    if local_state_resources():
+        if remote_exists():
+            die("There is Terraform state both in this folder (terraform.tfstate) and in\n"
+                "    s3://%s/%s. Not overwriting either.\n"
+                "    If the S3 one is right, move terraform.tfstate away and run ./archive again."
+                % (bucket, STATE_KEY))
+        info("Moving the Terraform state from this folder to s3://%s/%s (one time)..." % (bucket, STATE_KEY))
+        terraform(init + ["-migrate-state", "-force-copy"], "Moving the Terraform state to S3")
+        if not remote_exists():
+            die("The state did not arrive in s3://%s/%s; terraform.tfstate was left in place." % (bucket, STATE_KEY))
+        if LOCAL_STATE.exists():
+            LOCAL_STATE.replace(backup)
+        info(green("ok ") + "state moved; the old local copy is kept as %s (safe to delete)" % backup.name)
+    else:
+        if LOCAL_STATE.exists():  # empty leftover; would only confuse terraform init
+            LOCAL_STATE.replace(backup)
+        terraform(init, "terraform init")
+
+
+def connect_saved_backend():
+    """For status/teardown: check the login and make sure Terraform uses this folder's S3 state."""
+    saved = load_vars()
+    if not saved.get("region"):
+        return None
+    account = caller_account()
+    check_same_account(saved, account)
+    account["region"] = saved["region"]
+    if (LOCAL_STATE.exists() or not BACKEND_FILE.exists()
+            or not (ROOT / ".terraform" / "terraform.tfstate").exists()):
+        check_terraform_version()
+        setup_backend(Aws(saved["region"]), account)
+    return saved
 
 
 def account_str(account):
@@ -630,8 +756,8 @@ def cmd_run():
 
 
 def cmd_status():
-    saved = load_vars()
-    if not saved.get("region"):
+    saved = connect_saved_backend()
+    if not saved:
         die("Nothing set up yet. Run ./archive first.")
     aws = Aws(saved["region"])
     outputs = tf_outputs()
@@ -668,9 +794,16 @@ def cmd_status():
     teardown()
 
 
+def cmd_teardown():
+    if not connect_saved_backend():
+        info("Nothing set up yet.")
+        return
+    teardown(ask_first=False)
+
+
 def main():
     command = sys.argv[1] if len(sys.argv) > 1 else "run"
-    commands = {"run": cmd_run, "status": cmd_status, "teardown": lambda: teardown(ask_first=False)}
+    commands = {"run": cmd_run, "status": cmd_status, "teardown": cmd_teardown}
     if command in ("-h", "--help", "help") or command not in commands:
         print(__doc__)
         sys.exit(0 if command in ("-h", "--help", "help") else 2)
