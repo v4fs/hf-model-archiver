@@ -1,0 +1,679 @@
+#!/usr/bin/env python3
+"""Archive Hugging Face model weights to S3 Glacier, interactively.
+
+  ./archive            choose models and run an archive job
+  ./archive status     show what is archived; follow a job that is still running
+  ./archive teardown   remove the EC2 instance (the archive bucket is always kept)
+
+Needs: python3, terraform, aws CLI with working credentials. No pip packages.
+"""
+import concurrent.futures
+import fnmatch
+import getpass
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+VARS_FILE = ROOT / "archive.auto.tfvars.json"
+LOG_DIR = ROOT / ".archive-logs"
+TOKEN_PARAM = "/hf-archive/hf_token"
+HF_URL = "https://huggingface.co"
+USER_AGENT = "hf-archive/1.0"
+INSTANCE_TYPE = "t3.small"
+INSTANCE_HOURLY = 0.0208  # t3.small on-demand, us-east-1
+POLL_SECONDS = 20
+
+# "Weights + what you need to load them" preset. Same glob semantics as scripts/archive.py.
+WEIGHTS_PATTERNS = [
+    "*.safetensors", "*.json", "tokenizer*", "*.model", "*.tiktoken", "*.txt",
+    "*.jinja", "*.py", "*.md", "LICENSE*", "NOTICE*", "USE_POLICY*",
+]
+
+STORAGE_CLASSES = [
+    # (S3 class, label, $/GB-month in us-east-1, retrieval note)
+    ("GLACIER", "Glacier Flexible Retrieval", 0.0036, "restore takes 3-5 h (or minutes, paid); 90-day minimum"),
+    ("DEEP_ARCHIVE", "Glacier Deep Archive", 0.00099, "cheapest; restore takes ~12 h; 180-day minimum"),
+    ("GLACIER_IR", "Glacier Instant Retrieval", 0.004, "download any time, no restore; 90-day minimum"),
+]
+
+
+# ------------------------------------------------------------------ terminal helpers
+
+_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def _style(code):
+    return (lambda s: "\033[%sm%s\033[0m" % (code, s)) if _COLOR else (lambda s: str(s))
+
+
+bold, dim, green, yellow, red, cyan = (_style(c) for c in ("1", "2", "32", "33", "31", "36"))
+
+
+def step(msg):
+    print("\n" + bold(cyan("==> ") + msg))
+
+
+def info(msg=""):
+    print("    " + msg)
+
+
+def warn(msg):
+    print(yellow("    ! " + msg))
+
+
+def die(msg):
+    print(red("\n  x " + msg))
+    sys.exit(1)
+
+
+def ask(prompt, default=""):
+    suffix = " [%s]" % default if default else ""
+    try:
+        value = input("    %s%s: " % (prompt, suffix)).strip()
+    except EOFError:
+        print()
+        die("Cancelled.")
+    return value or default
+
+
+def confirm(prompt, default=True):
+    hint = "Y/n" if default else "y/N"
+    while True:
+        value = ask("%s (%s)" % (prompt, hint)).lower()
+        if not value:
+            return default
+        if value in ("y", "yes"):
+            return True
+        if value in ("n", "no"):
+            return False
+
+
+def size_str(n):
+    if n >= 1e8:
+        return "%.1f GB" % (n / 1e9)
+    return "%.0f MB" % (n / 1e6) if n >= 1e6 else "%.0f KB" % max(n / 1e3, 1)
+
+
+def money(dollars):
+    return "<$0.01" if dollars < 0.01 else "$%.2f" % dollars
+
+
+def count_str(n):
+    for unit in ("", "k", "M", "B"):
+        if n < 1000:
+            return ("%d%s" if unit == "" else "%.1f%s") % (n, unit)
+        n /= 1000.0
+    return "%.1fT" % n
+
+
+def parse_numbers(text, upper):
+    picked = []
+    for part in re.split(r"[,\s]+", text.strip()):
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+        if not m:
+            warn("ignored '%s' (not a number)" % part)
+            continue
+        lo, hi = int(m.group(1)), int(m.group(2) or m.group(1))
+        for i in range(lo, hi + 1):
+            if 1 <= i <= upper and i not in picked:
+                picked.append(i)
+            elif not 1 <= i <= upper:
+                warn("ignored %d (out of range)" % i)
+    return picked
+
+
+# ------------------------------------------------------------------ subprocess helpers
+
+class CommandFailed(Exception):
+    pass
+
+
+def run(cmd, check=True):
+    r = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
+    if check and r.returncode != 0:
+        detail = (r.stderr or r.stdout or "").strip()
+        raise CommandFailed("%s failed:\n      %s" % (" ".join(cmd[:3]), detail[-1500:].replace("\n", "\n      ")))
+    return r
+
+
+class Aws:
+    def __init__(self, region):
+        self.region = region
+
+    def __call__(self, *args, check=True, raw=False):
+        r = run(["aws", *args, "--region", self.region, "--output", "json"], check=check)
+        if r.returncode != 0:
+            return None
+        out = r.stdout.strip()
+        if raw:
+            return r.stdout
+        return json.loads(out) if out else None
+
+
+def terraform(args, label):
+    """Run terraform with output going to a log file; show the tail only if it fails."""
+    LOG_DIR.mkdir(exist_ok=True)
+    log = LOG_DIR / ("terraform-%s-%s.log" % (args[0], datetime.now().strftime("%Y%m%d-%H%M%S")))
+    with open(log, "w") as fh:
+        r = subprocess.run(["terraform", *args, "-input=false", "-no-color"],
+                           cwd=str(ROOT), stdout=fh, stderr=subprocess.STDOUT)
+    if r.returncode != 0:
+        tail = log.read_text().strip().splitlines()[-30:]
+        die("%s failed. Last lines of %s:\n%s" % (label, log.relative_to(ROOT),
+                                                  "\n".join("      " + l for l in tail)))
+
+
+def tf_outputs():
+    r = run(["terraform", "output", "-json"], check=False)
+    try:
+        return {k: v.get("value") for k, v in json.loads(r.stdout or "{}").items()}
+    except ValueError:
+        return {}
+
+
+def tf_has_instance():
+    r = run(["terraform", "state", "list"], check=False)
+    return "aws_instance.archiver[0]" in r.stdout.split()
+
+
+def load_vars():
+    return json.loads(VARS_FILE.read_text()) if VARS_FILE.exists() else {}
+
+
+def save_vars(values):
+    VARS_FILE.write_text(json.dumps(values, indent=2) + "\n")
+
+
+# ------------------------------------------------------------------ Hugging Face API
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class HuggingFace:
+    def __init__(self, token=None):
+        self.token = token
+
+    def _request(self, url, method="GET"):
+        headers = {"User-Agent": USER_AGENT}
+        if self.token:
+            headers["Authorization"] = "Bearer " + self.token
+        return urllib.request.Request(url, headers=headers, method=method)
+
+    def get(self, path, **params):
+        url = HF_URL + path + ("?" + urllib.parse.urlencode(params) if params else "")
+        with urllib.request.urlopen(self._request(url), timeout=30) as resp:
+            return json.load(resp)
+
+    def whoami(self):
+        """Return the username for the token, or None if the token is rejected."""
+        try:
+            return self.get("/api/whoami-v2").get("name")
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                return None
+            raise
+
+    def search(self, query, limit=10):
+        hits = self.get("/api/models", search=query, sort="downloads", direction="-1", limit=str(limit))
+        return [h.get("id") or h.get("modelId") for h in hits]
+
+    def model(self, repo_id):
+        """Model metadata with per-file sizes, or None if it does not exist / is not visible."""
+        try:
+            d = self.get("/api/models/" + urllib.parse.quote(repo_id, safe="/"), blobs="true")
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403, 404):
+                return None
+            raise
+        return {
+            "id": d["id"],
+            "sha": d["sha"],
+            "gated": d.get("gated") or False,
+            "downloads": d.get("downloads") or 0,
+            "files": {s["rfilename"]: s.get("size") or 0 for s in d.get("siblings", [])},
+        }
+
+    def can_download(self, model):
+        """True if this token may download the (possibly gated) repo's files."""
+        files = list(model["files"])
+        if not files:
+            return True
+        probe = next((f for f in files if f.endswith(".json")), files[0])
+        url = "%s/%s/resolve/%s/%s" % (HF_URL, model["id"], model["sha"], urllib.parse.quote(probe))
+        opener = urllib.request.build_opener(_NoRedirect)
+        try:
+            opener.open(self._request(url, "HEAD"), timeout=30)
+            return True
+        except urllib.error.HTTPError as e:
+            return e.code < 400  # 3xx = redirect to the file = allowed
+
+
+def matches(path, patterns):
+    if not patterns:
+        return True
+    return any(fnmatch.fnmatch(path, p + "*" if p.endswith("/") else p) for p in patterns)
+
+
+def has_safetensors(model):
+    return any(f.endswith(".safetensors") for f in model["files"])
+
+
+def patterns_for(model, mode):
+    return WEIGHTS_PATTERNS if mode == "weights" and has_safetensors(model) else None
+
+
+def download_size(model, patterns):
+    return sum(size for name, size in model["files"].items() if matches(name, patterns))
+
+
+# ------------------------------------------------------------------ steps
+
+def preflight():
+    step("Checking your setup")
+    missing = [(tool, hint) for tool, hint in (("terraform", "brew install terraform"),
+                                              ("aws", "brew install awscli")) if not shutil.which(tool)]
+    if missing:
+        die("Missing tools:\n" + "\n".join("      %s  ->  install with: %s" % m for m in missing))
+
+    r = run(["aws", "sts", "get-caller-identity", "--output", "json"], check=False)
+    if r.returncode != 0:
+        last = (r.stderr.strip().splitlines() or ["unknown error"])[-1]
+        die("AWS credentials are not working:\n      %s\n"
+            "    Set them up with `aws configure` (or `aws sso login`) and run ./archive again." % last)
+    identity = json.loads(r.stdout)
+
+    account = {
+        "id": identity["Account"],
+        "who": identity["Arn"].split(":")[-1],
+        "source": ("profile " + os.environ["AWS_PROFILE"] if os.environ.get("AWS_PROFILE")
+                   else "environment variables" if os.environ.get("AWS_ACCESS_KEY_ID")
+                   else "default profile"),
+    }
+
+    saved = load_vars()
+    if saved.get("aws_account_id") and saved["aws_account_id"] != account["id"]:
+        die("This folder's archive lives in AWS account %s, but you are logged in to %s.\n"
+            "    Switch credentials (e.g. export AWS_PROFILE=...) and run ./archive again."
+            % (saved["aws_account_id"], account["id"]))
+    if saved.get("region"):
+        region = saved["region"]
+    else:
+        default = (os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
+                   or run(["aws", "configure", "get", "region"], check=False).stdout.strip() or "us-east-1")
+        region = ask("AWS region for the archive", default)
+    account["region"] = region
+    info("AWS account: " + account_str(account))
+    if not confirm("Use this account?"):
+        die("Cancelled. Switch credentials (e.g. export AWS_PROFILE=...) and run ./archive again.")
+
+    if not (ROOT / ".terraform").exists():
+        info("Preparing Terraform (first run downloads the AWS provider)...")
+    terraform(["init"], "terraform init")
+    return account
+
+
+def account_str(account):
+    return "%s  (%s, via %s)  region %s" % (bold(account["id"]), account["who"], account["source"],
+                                           bold(account["region"]))
+
+
+def store_token(aws, token):
+    fd, path = tempfile.mkstemp(suffix=".json")  # 0600; keeps the token off the command line
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump({"Name": TOKEN_PARAM, "Value": token, "Type": "SecureString", "Overwrite": True}, fh)
+        aws("ssm", "put-parameter", "--cli-input-json", "file://" + path)
+    finally:
+        os.unlink(path)
+
+
+def token_step(aws):
+    step("Hugging Face token")
+    try:
+        saved = aws("ssm", "get-parameter", "--name", TOKEN_PARAM, "--with-decryption", check=False)
+        if saved:
+            token = saved["Parameter"]["Value"]
+            user = HuggingFace(token).whoami()
+            if user:
+                if confirm("Use your saved token (Hugging Face user %s)?" % bold(user)):
+                    return token
+            else:
+                warn("The saved token no longer works; please enter a new one.")
+
+        info("Create a token at https://huggingface.co/settings/tokens (\"Read\" access is enough).")
+        while True:
+            token = getpass.getpass("    Paste your token (hidden): ").strip()
+            if not token:
+                continue
+            user = HuggingFace(token).whoami()
+            if user:
+                break
+            warn("Hugging Face rejected that token. Try again (Ctrl-C to quit).")
+    except urllib.error.URLError as e:
+        die("Could not reach huggingface.co: %s" % e)
+
+    store_token(aws, token)
+    info(green("ok ") + "token for %s saved in AWS SSM Parameter Store (%s)" % (bold(user), TOKEN_PARAM))
+    return token
+
+
+def fetch_models(hf, repo_ids):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        return [m for m in pool.map(hf.model, repo_ids) if m]
+
+
+def pick_models(hf):
+    step("Choose models")
+    info("Type a search (e.g. %s) or an exact repo id (e.g. %s)." % (bold("llama 3.1 8b"), bold("Qwen/Qwen2.5-7B-Instruct")))
+    info("Press Enter on an empty line when you are done.")
+    chosen = {}
+
+    def add(model):
+        if model["id"] in chosen:
+            return
+        if model["gated"] and not hf.can_download(model):
+            warn("%s is gated and your token has no access yet." % model["id"])
+            warn("Accept the license at %s/%s, then add it again." % (HF_URL, model["id"]))
+            return
+        chosen[model["id"]] = model
+        info(green("+ ") + model["id"])
+
+    while True:
+        print()
+        if chosen:
+            info(dim("selected: " + ", ".join(chosen)))
+        query = ask("search or repo id")
+        if not query:
+            if chosen:
+                return list(chosen.values())
+            warn("Pick at least one model.")
+            continue
+        try:
+            if re.fullmatch(r"[\w.\-]+/[\w.\-]+", query):
+                model = hf.model(query)
+                if model:
+                    add(model)
+                    continue
+                info(dim("no repo called %s, searching instead..." % query))
+            ids = hf.search(query)
+            results = fetch_models(hf, ids)
+        except urllib.error.URLError as e:
+            warn("Hugging Face request failed: %s" % e)
+            continue
+        if not results:
+            warn("No models found for '%s'." % query)
+            continue
+
+        width = max(len(m["id"]) for m in results)
+        for i, m in enumerate(results, 1):
+            weights = has_safetensors(m)
+            size = download_size(m, WEIGHTS_PATTERNS if weights else None)
+            tags = []
+            if not weights:
+                tags.append("no safetensors")
+            if m["gated"]:
+                tags.append("gated")
+            if m["id"] in chosen:
+                tags.append("selected")
+            info("%2d. %-*s %10s  %7s downloads  %s" % (i, width, m["id"], size_str(size),
+                                                       count_str(m["downloads"]), yellow(", ".join(tags))))
+        picked = ask("numbers to add, e.g. 1,3 (Enter to skip)")
+        for i in parse_numbers(picked, len(results)):
+            add(results[i - 1])
+
+
+def pick_files(models):
+    weights_total = sum(download_size(m, patterns_for(m, "weights")) for m in models)
+    all_total = sum(download_size(m, None) for m in models)
+    if weights_total == all_total:
+        return "all"
+    step("Which files?")
+    info("1. Weights (.safetensors) + config, tokenizer, license   %10s   (recommended)" % size_str(weights_total))
+    info("2. Everything in the repo (also .bin / .gguf / onnx copies) %8s" % size_str(all_total))
+    no_st = [m["id"] for m in models if not has_safetensors(m)]
+    if no_st:
+        info(dim("(%s: no .safetensors, so all files are kept either way)" % ", ".join(no_st)))
+    return "all" if ask("choose 1 or 2", "1") == "2" else "weights"
+
+
+def pick_storage(total_bytes, current):
+    step("Storage class")
+    default = 1
+    for i, (cls, label, price, note) in enumerate(STORAGE_CLASSES, 1):
+        if cls == current:
+            default = i
+        monthly = total_bytes / 1e9 * price
+        info("%d. %-27s ~%s/month   %s" % (i, label, money(monthly), dim(note)))
+    choice = parse_numbers(ask("choose", str(default)), len(STORAGE_CLASSES))
+    return STORAGE_CLASSES[(choice[0] if choice else default) - 1]
+
+
+def manifest_key(job):
+    return "%s/%s/_manifest.json" % (job["repo_id"], job["revision"])
+
+
+def is_archived(aws, bucket, job):
+    return bucket and aws("s3api", "head-object", "--bucket", bucket, "--key", manifest_key(job), check=False) is not None
+
+
+def instance_state(aws, instance_id):
+    if not instance_id:
+        return None
+    state = aws("ec2", "describe-instances", "--instance-ids", instance_id,
+                "--query", "Reservations[0].Instances[0].State.Name", check=False)
+    return state or "unknown"  # "unknown" = API hiccup; keep polling
+
+
+def watch(aws, bucket, instance_id, run_id):
+    """Stream the job log from S3 until the job reports it is finished or the instance stops."""
+    step("Archiving")
+    info("The instance installs its tools first (~3 min), then downloads and uploads each model.")
+    info(dim("Ctrl-C stops watching only; the job keeps running in AWS. Check back with ./archive status"))
+    key = "_logs/%s.log" % run_id
+    printed, started, hinted = 0, time.time(), False
+    try:
+        while True:
+            state = instance_state(aws, instance_id)
+            text = aws("s3", "cp", "s3://%s/%s" % (bucket, key), "-", check=False, raw=True) or ""
+            lines = text.splitlines()
+            for line in lines[printed:]:
+                print("    " + dim("| ") + line)
+            printed = len(lines)
+            if any(l.startswith(("archive job finished", "BOOTSTRAP FAILED")) for l in lines):
+                return
+            if state in ("stopping", "stopped", "shutting-down", "terminated"):
+                return
+            if not lines and not hinted and time.time() - started > 15 * 60:
+                warn("No log after 15 minutes; the instance may be stuck while setting up.")
+                warn("Check it in the EC2 console (Actions > Monitor > Get system log).")
+                hinted = True
+            time.sleep(POLL_SECONDS)
+    except KeyboardInterrupt:
+        print()
+        info("Stopped watching. The job keeps running and the instance stops itself when done.")
+        info("Run %s to check on it." % bold("./archive status"))
+        sys.exit(0)
+
+
+def report(aws, bucket, jobs):
+    step("Result")
+    failed = 0
+    for job in jobs:
+        if is_archived(aws, bucket, job):
+            info(green("ok ") + "%s  ->  s3://%s/%s/%s/" % (job["repo_id"], bucket, job["repo_id"], job["revision"]))
+        else:
+            failed += 1
+            info(red("x  ") + "%s  not archived (see the log above)" % job["repo_id"])
+    return failed
+
+
+def teardown(ask_first=True):
+    if not tf_has_instance():
+        info("No instance to remove.")
+        return
+    if ask_first and not confirm("Remove the EC2 instance now? The archive stays in S3."):
+        info("Kept. Remove it later with %s (its disk costs a little while it exists)." % bold("./archive teardown"))
+        return
+    values = load_vars()
+    values["create_instance"] = False
+    save_vars(values)
+    info("Removing the instance...")
+    terraform(["apply", "-auto-approve"], "Removing the instance")
+    info(green("ok ") + "instance removed; nothing is left running.")
+
+
+# ------------------------------------------------------------------ commands
+
+def cmd_run():
+    print(bold("\nHugging Face -> S3 Glacier archiver"))
+    account = preflight()
+    region = account["region"]
+    aws = Aws(region)
+    hf = HuggingFace(token_step(aws))
+    saved = load_vars()
+    outputs = tf_outputs()
+    bucket = outputs.get("bucket")
+
+    if outputs.get("instance_id") and instance_state(aws, outputs["instance_id"]) in ("pending", "running"):
+        warn("A previous archive job may still be running (its instance is up).")
+        if not confirm("Replace it and start a new job?", default=False):
+            info("Follow it with %s instead." % bold("./archive status"))
+            return
+
+    models = pick_models(hf)
+    mode = pick_files(models)
+
+    jobs = []
+    for m in models:
+        patterns = patterns_for(m, mode)
+        jobs.append({"repo_id": m["id"], "revision": m["sha"], "allow_patterns": patterns,
+                     "size": download_size(m, patterns)})
+    for job in jobs:
+        job["done"] = is_archived(aws, bucket, job)
+    todo = [j for j in jobs if not j["done"]]
+    if not todo:
+        step("Nothing to do")
+        info("All selected models are already archived at their current version.")
+        return
+
+    total = sum(j["size"] for j in todo)
+    storage_class, storage_label, price, _ = pick_storage(total, saved.get("storage_class"))
+    largest = max(j["size"] for j in todo)
+    disk_gb = max(20, int(math.ceil((largest / 1e9 * 1.1 + 8) / 10.0) * 10))
+    hourly = INSTANCE_HOURLY + disk_gb * 0.08 / 730
+
+    step("Summary")
+    width = max(len(j["repo_id"]) for j in jobs)
+    for j in jobs:
+        note = dim("already archived, skipped") if j["done"] else dim("@ " + j["revision"][:10])
+        info("%-*s %10s   %s" % (width, j["repo_id"], size_str(j["size"]), note))
+    info("")
+    info("AWS:       " + account_str(account))
+    info("Archive:   %s in %s, about %s/month" % (bold(size_str(total)), storage_label, money(total / 1e9 * price)))
+    info("Temporary: %s instance with a %d GB disk, ~$%.3f/hour, removed at the end" % (INSTANCE_TYPE, disk_gb, hourly))
+    if not confirm("Start?"):
+        die("Cancelled. Nothing was created.")
+
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    saved.update({
+        "region": region,
+        "aws_account_id": account["id"],
+        "create_instance": True,
+        "run_id": run_id,
+        "storage_class": storage_class,
+        "root_volume_gb": disk_gb,
+        "instance_type": INSTANCE_TYPE,
+        "hf_models": [{"repo_id": j["repo_id"], "revision": j["revision"], "allow_patterns": j["allow_patterns"]}
+                      for j in todo],
+    })
+    save_vars(saved)
+
+    step("Creating AWS resources")
+    info("S3 bucket (first run only), permissions and a temporary instance, about 1-2 minutes...")
+    terraform(["apply", "-auto-approve"], "terraform apply")
+    outputs = tf_outputs()
+    bucket = outputs["bucket"]
+    info(green("ok ") + "bucket %s, instance %s" % (bold(bucket), outputs.get("instance_id")))
+
+    watch(aws, bucket, outputs.get("instance_id"), run_id)
+    failed = report(aws, bucket, todo)
+    print()
+    teardown()
+    if failed:
+        die("%d model(s) failed. Fix the cause shown in the log and run ./archive again;"
+            " finished models are skipped." % failed)
+    print(green(bold("\n  Done.")) + " Your weights are in s3://%s/\n" % bucket)
+
+
+def cmd_status():
+    saved = load_vars()
+    if not saved.get("region"):
+        die("Nothing set up yet. Run ./archive first.")
+    aws = Aws(saved["region"])
+    outputs = tf_outputs()
+    bucket = outputs.get("bucket")
+    if not bucket:
+        die("No archive bucket yet. Run ./archive first.")
+
+    step("Archive  s3://%s/  (%s)" % (bucket, saved["region"]))
+    keys = aws("s3api", "list-objects-v2", "--bucket", bucket,
+               "--query", "Contents[?ends_with(Key, '_manifest.json')].Key", check=False) or []
+    if not keys:
+        info("Nothing archived yet.")
+    for key in sorted(keys):
+        text = aws("s3", "cp", "s3://%s/%s" % (bucket, key), "-", check=False, raw=True)
+        try:
+            m = json.loads(text or "")
+            info("%-50s %10s  %-12s @ %s  %s" % (m["repo_id"], size_str(m["total_bytes"]), m["storage_class"],
+                                                 m["commit_sha"][:10], dim(m["archived_at"][:10])))
+        except (ValueError, KeyError):
+            info(key)
+
+    instance_id = outputs.get("instance_id")
+    state = instance_state(aws, instance_id)
+    step("Instance")
+    if not instance_id:
+        info("None (nothing is running).")
+        return
+    info("%s is %s" % (instance_id, bold(state)))
+    jobs = saved.get("hf_models", [])
+    if state in ("pending", "running"):
+        watch(aws, bucket, instance_id, saved.get("run_id", "manual"))
+        report(aws, bucket, jobs)
+        print()
+    teardown()
+
+
+def main():
+    command = sys.argv[1] if len(sys.argv) > 1 else "run"
+    commands = {"run": cmd_run, "status": cmd_status, "teardown": lambda: teardown(ask_first=False)}
+    if command in ("-h", "--help", "help") or command not in commands:
+        print(__doc__)
+        sys.exit(0 if command in ("-h", "--help", "help") else 2)
+    try:
+        commands[command]()
+    except CommandFailed as e:
+        die(str(e))
+    except KeyboardInterrupt:
+        print()
+        die("Cancelled.")
+
+
+if __name__ == "__main__":
+    main()

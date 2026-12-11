@@ -1,0 +1,270 @@
+# Hugging Face Model Archiver
+
+**Saves copies of Hugging Face models in your own AWS account, in cheap long-term storage
+(S3 Glacier).** You run one command, answer a few questions, and the tool does the rest.
+
+```mermaid
+flowchart LR
+    you([You]) -->|./archive| tool[archive tool<br/>on your computer]
+    tool -->|creates a temporary server| ec2[EC2 server<br/>in your AWS]
+    hf[(Hugging Face)] -->|downloads model| ec2
+    ec2 -->|uploads model| s3[(S3 Glacier<br/>your archive)]
+    tool -.->|removes the server<br/>when done| ec2
+```
+
+A 7B model (~15 GB) costs about **$0.05 per month** to keep.
+
+---
+
+## Before you start (one time)
+
+**1. Install the tools**
+
+```sh
+brew install terraform awscli
+```
+
+**2. Log in to AWS**
+
+```sh
+aws configure                  # or: aws sso login
+aws sts get-caller-identity    # shows the account you're logged in to
+```
+
+**3. Get a Hugging Face token**
+
+Go to <https://huggingface.co/settings/tokens> and create a token with **Read** access.
+For gated models (Llama, Gemma, …), first open the model's page and accept its license.
+
+---
+
+## Start
+
+```sh
+./archive
+```
+
+That's it. The tool asks you questions; press **Enter** to accept the answer in `[brackets]`.
+
+---
+
+## What you will see
+
+**1. Your AWS account.** Check that this is the right account before going on.
+
+```
+==> Checking your setup
+    AWS region for the archive [us-east-1]:
+    AWS account: 111122223333  (user/alex, via default profile)  region us-east-1
+    Use this account? (Y/n):
+```
+
+**2. Your Hugging Face token.** Paste it; nothing shows while you paste. It is saved in your AWS
+account, so the next run only asks whether to reuse it.
+
+```
+==> Hugging Face token
+    Paste your token (hidden):
+    ok token for alex saved in AWS SSM Parameter Store (/hf-archive/hf_token)
+```
+
+**3. Pick models.** Type a search, then the numbers you want. You can also paste an exact name
+like `Qwen/Qwen2.5-7B-Instruct`. Press **Enter** on an empty line when you're done.
+
+```
+==> Choose models
+    search or repo id: qwen2.5 0.5b instruct
+     1. Qwen/Qwen2.5-0.5B-Instruct                 1.0 GB     3.3M downloads
+     2. Qwen/Qwen2.5-0.5B-Instruct-GGUF            5.4 GB   718.1k downloads  no safetensors
+     ...
+    numbers to add, e.g. 1,3 (Enter to skip): 1
+    + Qwen/Qwen2.5-0.5B-Instruct
+```
+
+**4. Choose options.** Which files to keep (weights only is usually right) and how cheap and slow
+the storage should be. Each option shows its monthly price.
+
+**5. Confirm.** This is the last screen before anything is created. It shows the account again.
+
+```
+==> Summary
+    Qwen/Qwen2.5-0.5B-Instruct        1.0 GB   @ 7ae557604a
+
+    AWS:       111122223333  (user/alex, via default profile)  region us-east-1
+    Archive:   1.0 GB in Glacier Flexible Retrieval, about <$0.01/month
+    Temporary: t3.small instance with a 20 GB disk, ~$0.023/hour, removed at the end
+    Start? (Y/n):
+```
+
+**6. Wait.** Setup takes about 3 minutes, then the server's progress appears every ~20 seconds.
+
+```
+==> Archiving
+    | [..] Qwen/Qwen2.5-0.5B-Instruct@7ae557604adf: downloading
+    | [..] Qwen/Qwen2.5-0.5B-Instruct@7ae557604adf: uploading 10 files (1.0 GB) as GLACIER
+    | [..] Qwen/Qwen2.5-0.5B-Instruct@7ae557604adf: done -> s3://hf-archive-.../
+```
+
+You can close the window or press **Ctrl-C**. The job keeps running in AWS; check on it later
+with `./archive status`.
+
+**7. Done.** The tool shows where each model was saved and offers to remove the server
+(answer **Y**). Only your archive is left.
+
+```
+==> Result
+    ok Qwen/Qwen2.5-0.5B-Instruct  ->  s3://hf-archive-.../Qwen/Qwen2.5-0.5B-Instruct/7ae5576.../
+    Remove the EC2 instance now? The archive stays in S3. (Y/n):
+```
+
+---
+
+## Everyday commands
+
+| Command | What it does |
+|---|---|
+| `./archive` | Archive more models. Models you already archived are skipped. |
+| `./archive status` | List what's archived and follow a job that's still running. |
+| `./archive teardown` | Remove the temporary server if it's still there. Never touches the archive. |
+
+---
+
+## Getting a model back
+
+Glacier is cheap because files are "frozen". To download a model, you first ask AWS to thaw it
+(3–5 hours), then copy it:
+
+```sh
+B=hf-archive-xxxx                                   # your bucket, shown by ./archive status
+P="Qwen/Qwen2.5-0.5B-Instruct/<commit>/"            # the model's folder
+
+# 1. ask AWS to thaw the files (keeps them downloadable for 7 days)
+aws s3api list-objects-v2 --bucket "$B" --prefix "$P" --query 'Contents[].Key' --output text | tr '\t' '\n' |
+  grep -v '_manifest.json$' |
+  while read -r k; do
+    aws s3api restore-object --bucket "$B" --key "$k" \
+      --restore-request '{"Days":7,"GlacierJobParameters":{"Tier":"Standard"}}'
+  done
+
+# 2. a few hours later, download them
+aws s3 cp --recursive --force-glacier-transfer "s3://$B/$P" ./restored/
+```
+
+If you picked **Glacier Instant Retrieval**, skip step 1. If you picked **Deep Archive**, step 1
+takes about 12 hours.
+
+---
+
+# Details
+
+Everything below is reference material; you don't need it to use the tool.
+
+## How a run works
+
+```mermaid
+sequenceDiagram
+    actor You
+    participant T as ./archive<br/>(your computer)
+    participant HF as Hugging Face
+    participant AWS as Your AWS account
+    participant EC2 as Temporary server
+
+    You->>T: ./archive
+    T->>AWS: who am I? (shows account, you confirm)
+    You->>T: token
+    T->>HF: check token
+    T->>AWS: save token (SSM Parameter Store, encrypted)
+    You->>T: pick models
+    T->>HF: search, sizes, gated-access check
+    You->>T: confirm summary
+    T->>AWS: create bucket + server (Terraform)
+    AWS->>EC2: boot
+    EC2->>AWS: read token
+    loop each model
+        EC2->>HF: download
+        EC2->>AWS: upload to S3 Glacier + manifest
+    end
+    EC2->>AWS: upload log, then stop
+    T->>AWS: read log every 20 s and show it to you
+    T->>AWS: remove server (Terraform)
+```
+
+## What gets created in your AWS account
+
+| Resource | Kept? |
+|---|---|
+| **S3 bucket** `hf-archive-…`: private, encrypted, versioned, HTTPS-only | Kept. Terraform cannot delete it while it has files in it. |
+| **EC2 server** `t3.small` in your default VPC: no SSH, no open ports | Only while a job runs |
+| IAM role (read the token, write to the bucket) and security group (outbound only) | Kept, free |
+| SSM parameter `/hf-archive/hf_token` (encrypted) | Kept until you delete it |
+
+Nothing about your account is in the code. The tool uses whatever AWS login is active. On the
+first run it remembers the account and region in `archive.auto.tfvars.json`, which is local and
+not committed. From then on, both the tool and Terraform refuse to run if you're logged in to a
+different account.
+
+## How your files are stored
+
+```
+s3://hf-archive-xxxx/
+├── Qwen/Qwen2.5-0.5B-Instruct/
+│   └── 7ae557604adf.../            ← exact Hugging Face version (commit)
+│       ├── _manifest.json          ← list of files with sizes + SHA-256 (not frozen, readable anytime)
+│       ├── model.safetensors       ← frozen (Glacier)
+│       └── config.json, tokenizer.json, ...
+└── _logs/                          ← log of every run
+```
+
+- **Versions are never overwritten.** If the model is updated on Hugging Face and you archive it
+  again, the new version gets its own folder.
+- **Removing a model from your list never deletes it from S3.** Deleting is always a manual step.
+- **`_manifest.json` is written last.** If it exists, that model was archived completely.
+
+## Storage options
+
+| Option | Price per GB per month | To get files back | Minimum billing |
+|---|---|---|---|
+| Glacier Flexible Retrieval (default) | ~$0.0036 | 3–5 h (minutes if you pay for expedited) | 90 days |
+| Glacier Deep Archive | ~$0.00099 | ~12 h | 180 days |
+| Glacier Instant Retrieval | ~$0.004 | immediately | 90 days |
+
+The temporary server costs about $0.03/hour while it exists. Downloading from Hugging Face into
+AWS is free. Prices are for us-east-1.
+
+## Security
+
+- **Your token** stays out of the code, Terraform files and command history. It is stored
+  encrypted in AWS SSM, and only the archive server is allowed to read it.
+- **The server** has no SSH and no open inbound ports, and only exists during a run.
+- **The bucket** is private, blocks public access, accepts only encrypted connections and keeps
+  old versions of every file.
+
+## Troubleshooting
+
+| You see | Do this |
+|---|---|
+| `AWS credentials are not working` | Run `aws configure` (or `aws sso login`), then `./archive` again. |
+| `This folder's archive lives in AWS account …` | You're logged in to a different account. Switch with `export AWS_PROFILE=…`. |
+| `… is gated and your token has no access yet` | Open the link shown, accept the license, add the model again. |
+| `Hugging Face rejected that token` | Create a new token with Read access. |
+| `BOOTSTRAP FAILED` in the log | Server setup failed; the log above it shows why. Run `./archive` again. |
+| A model shows `x not archived` | Its error is in the log above. Run `./archive` again; finished models are skipped. |
+| `No log after 15 minutes` | EC2 console → your instance → Actions → Monitor → Get system log. |
+
+Terraform logs from each run are in `.archive-logs/`.
+
+## Using Terraform directly (advanced)
+
+The tool only writes `archive.auto.tfvars.json` and runs Terraform, so you can do the same steps
+by hand:
+
+```sh
+read -rs HF_TOKEN && aws ssm put-parameter --region us-east-1 \
+  --name /hf-archive/hf_token --type SecureString --value "$HF_TOKEN" --overwrite; unset HF_TOKEN
+cp terraform.tfvars.example terraform.tfvars      # list your models
+terraform init && terraform apply
+terraform apply -var create_instance=false        # remove the server afterwards
+```
+
+Files: `archive` (the tool) · `*.tf` (AWS resources) · `scripts/user_data.sh.tftpl` (server
+setup) · `scripts/archive.py` (download + upload job, runs on the server).

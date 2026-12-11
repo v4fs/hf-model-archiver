@@ -1,0 +1,92 @@
+#!/bin/bash
+# Bootstraps the archiver. Rendered by Terraform templatefile(); the HF token is
+# NOT in here, it is fetched from SSM Parameter Store at run time.
+set -euo pipefail
+exec > >(tee -a /var/log/hf-archive-bootstrap.log) 2>&1
+
+# If setup fails, ship the log to S3 (so ./archive can show it) and stop the instance.
+bootstrap_failed() {
+  echo "BOOTSTRAP FAILED (line $1); uploading this log and stopping the instance"
+  aws s3 cp /var/log/hf-archive-bootstrap.log 's3://${bucket}/${log_key}' --region '${region}' \
+    --content-type text/plain --only-show-errors || true
+%{ if shutdown_when_done ~}
+  shutdown -h +1
+%{ endif ~}
+}
+trap 'bootstrap_failed $LINENO' ERR
+
+dnf install -y python3.11 python3.11-pip
+mkdir -p /opt/hf-archive /var/lib/hf-archive
+python3.11 -m venv /opt/hf-archive/venv
+/opt/hf-archive/venv/bin/pip install --quiet --upgrade pip "huggingface_hub>=0.30"
+
+# Bigger multipart chunks = far fewer (billed) PUT requests to Glacier.
+cat > /opt/hf-archive/aws-config <<'CFGEOF'
+[default]
+s3 =
+  multipart_chunksize = 64MB
+  max_concurrent_requests = 16
+CFGEOF
+
+cat > /opt/hf-archive/archive.py <<'PYEOF'
+${archive_py}
+PYEOF
+
+cat > /opt/hf-archive/config.json <<'JSONEOF'
+${config_json}
+JSONEOF
+
+cat > /opt/hf-archive/run.sh <<'SHEOF'
+#!/bin/bash
+set -uo pipefail
+LOG=/var/log/hf-archive.log
+exec > >(tee -a "$LOG") 2>&1
+
+export AWS_DEFAULT_REGION='${region}'
+export AWS_CONFIG_FILE=/opt/hf-archive/aws-config
+export HF_HUB_DISABLE_TELEMETRY=1
+export HF_HUB_DISABLE_PROGRESS_BARS=1
+
+# Mirror the log to S3 every 30 s so progress is visible without logging in.
+upload_log() {
+  aws s3 cp "$LOG" 's3://${bucket}/${log_key}' --content-type text/plain --only-show-errors >/dev/null 2>&1 || true
+}
+( while sleep 30; do upload_log; done ) &
+UPLOADER=$!
+
+echo "archive job starting"
+HF_TOKEN="$(aws ssm get-parameter --name '${hf_token_param}' --with-decryption \
+  --query Parameter.Value --output text)" || echo "could not read HF token from SSM parameter ${hf_token_param}"
+export HF_TOKEN
+
+/opt/hf-archive/venv/bin/python -u /opt/hf-archive/archive.py /opt/hf-archive/config.json
+status=$?
+kill "$UPLOADER" 2>/dev/null
+echo "archive job finished with exit status $status"
+%{ if shutdown_when_done ~}
+echo "stopping the instance in 1 minute (sudo shutdown -c to cancel)"
+%{ endif ~}
+sleep 1
+upload_log
+%{ if shutdown_when_done ~}
+shutdown -h +1
+%{ endif ~}
+exit $status
+SHEOF
+chmod 700 /opt/hf-archive/run.sh
+
+cat > /etc/systemd/system/hf-archive.service <<'UNITEOF'
+[Unit]
+Description=Archive Hugging Face model weights to S3 Glacier
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/hf-archive/run.sh
+TimeoutStartSec=infinity
+UNITEOF
+
+systemctl daemon-reload
+# Runs once on first boot. Re-run any time with: sudo systemctl start hf-archive
+systemctl start --no-block hf-archive.service
