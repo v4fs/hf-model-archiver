@@ -435,15 +435,17 @@ def setup_backend(aws, account):
                 "    If the S3 one is right, move terraform.tfstate away and run ./archive again."
                 % (bucket, STATE_KEY))
         info("Moving the Terraform state from this folder to s3://%s/%s (one time)..." % (bucket, STATE_KEY))
+        # Copy first: after migrating, Terraform empties terraform.tfstate.
+        shutil.copy2(str(LOCAL_STATE), str(backup))
         terraform(init + ["-migrate-state", "-force-copy"], "Moving the Terraform state to S3")
         if not remote_exists():
-            die("The state did not arrive in s3://%s/%s; terraform.tfstate was left in place." % (bucket, STATE_KEY))
-        if LOCAL_STATE.exists():
-            LOCAL_STATE.replace(backup)
+            die("The state did not arrive in s3://%s/%s; a copy of it is in %s."
+                % (bucket, STATE_KEY, backup.name))
+        LOCAL_STATE.unlink()
         info(green("ok ") + "state moved; the old local copy is kept as %s (safe to delete)" % backup.name)
     else:
-        if LOCAL_STATE.exists():  # empty leftover; would only confuse terraform init
-            LOCAL_STATE.replace(backup)
+        if LOCAL_STATE.exists():  # empty leftover with no resources; would only confuse terraform init
+            LOCAL_STATE.unlink()
         terraform(init, "terraform init")
 
 
