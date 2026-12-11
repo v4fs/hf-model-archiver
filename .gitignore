@@ -8,3 +8,4 @@ archive.auto.tfvars.json
 backend.hcl
 .archive-logs/
 __pycache__/
+downloads/

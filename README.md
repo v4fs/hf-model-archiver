@@ -141,6 +141,8 @@ with `./archive status`.
 | Command | What it does |
 |---|---|
 | `./archive` | Archive more models, or more files of one (e.g. another GGUF version). Files already archived are skipped. |
+| `./archive list` | List what's archived, with the GGUF versions of each model. |
+| `./archive download` | Get a model back (thaws it first if needed). |
 | `./archive status` | List what's archived and follow a job that's still running. |
 | `./archive teardown` | Remove the temporary server if it's still there. Never touches the archive. |
 
@@ -148,28 +150,30 @@ with `./archive status`.
 
 ## Getting a model back
 
-Glacier is cheap because files are "frozen". To download a model, you first ask AWS to thaw it
-(3–5 hours), then copy it:
-
 ```sh
-B=hf-archive-xxxx                                   # your bucket, shown by ./archive status
-P="Qwen/Qwen2.5-0.5B-Instruct/<commit>/"            # the model's folder
-
-# 1. ask AWS to thaw the files (keeps them downloadable for 7 days)
-aws s3api list-objects-v2 --bucket "$B" --prefix "$P" --query 'Contents[].Key' --output text | tr '\t' '\n' |
-  grep -v '_manifest.json$' |
-  while read -r k; do
-    aws s3api restore-object --bucket "$B" --key "$k" \
-      --restore-request '{"Days":7,"GlacierJobParameters":{"Tier":"Standard"}}'
-  done
-
-# 2. a few hours later, download them
-aws s3 cp --recursive --force-glacier-transfer "s3://$B/$P" ./restored/
+./archive download
 ```
 
-If you picked **Glacier Instant Retrieval** or **S3 Standard**, skip step 1 (and drop
-`--force-glacier-transfer`). If you picked **Deep Archive**, step 1
-takes about 12 hours.
+Pick a model (and, for GGUF repos, which versions), and where to put it (default
+`downloads/<org>/<model>/`, laid out like the Hugging Face repo, so you can load it directly).
+
+Glacier is cheap because files are "frozen". If yours are, the tool first asks AWS to thaw them
+and shows the choices:
+
+| Speed | Glacier Flexible Retrieval | Glacier Deep Archive |
+|---|---|---|
+| Bulk (default) | 5–12 h, free | up to 48 h, ~$0.0025/GB |
+| Standard | 3–5 h, ~$0.01/GB | up to 12 h, ~$0.02/GB |
+| Expedited | 1–5 min, ~$0.03/GB | not available |
+
+The thawed copy stays downloadable for 3 days (billed like S3 Standard meanwhile). You can wait
+in the tool, or leave and run `./archive download` again later: it picks up where it stopped,
+also after an interrupted download. S3 Standard and Glacier Instant Retrieval files download
+right away.
+
+Downloading out of AWS costs about $0.09/GB (the first 100 GB each month are free); the tool
+shows the estimate before it starts. Every file is checked against the checksum Hugging Face
+published; a file that doesn't match is deleted and fetched again on the next run.
 
 ---
 

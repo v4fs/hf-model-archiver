@@ -2,6 +2,8 @@
 """Archive Hugging Face model weights to S3 (Glacier or Standard), interactively.
 
   ./archive            choose models and run an archive job
+  ./archive list       show what is archived (and which GGUF versions)
+  ./archive download   get a model back: thaw it if needed, download, verify
   ./archive status     show what is archived; follow a job that is still running
   ./archive teardown   remove the EC2 instance (the archive bucket is always kept)
 
@@ -11,6 +13,7 @@ import concurrent.futures
 import fnmatch
 import getpass
 import glob
+import hashlib
 import json
 import math
 import os
@@ -55,6 +58,19 @@ SERVERS = [
 GP3_GB_MONTH = 0.08
 GP3_MBPS_MONTH = 0.04  # per MB/s of disk throughput above the included 125
 SETUP_HOURS = 0.1
+
+# Getting files back (us-east-1). Thawing (restore) is per file: $/GB plus $/1000 requests.
+RESTORE_TIERS = [
+    # (tier, {class: (time, $/GB, $/1000 requests)})
+    ("Bulk", {"GLACIER": ("5-12 h", 0.0, 0.025), "DEEP_ARCHIVE": ("up to 48 h", 0.0025, 0.025)}),
+    ("Standard", {"GLACIER": ("3-5 h", 0.01, 0.05), "DEEP_ARCHIVE": ("up to 12 h", 0.02, 0.10)}),
+    ("Expedited", {"GLACIER": ("1-5 min", 0.03, 10.0)}),
+]
+RESTORE_DAYS = 3  # how long a thawed copy stays downloadable; billed at the S3 Standard rate meanwhile
+STANDARD_GB_MONTH = 0.023
+INSTANT_RETRIEVAL_GB = 0.03  # Glacier Instant Retrieval charges per GB read
+EGRESS_GB = 0.09  # data transfer to the internet; the first 100 GB each month are free
+RESTORE_POLL_SECONDS = 600
 
 STORAGE_CLASSES = [
     # (S3 class, label, $/GB-month in us-east-1, retrieval note)
@@ -306,6 +322,14 @@ def is_gguf(name):
     return name.lower().endswith(".gguf")
 
 
+def common_prefix(strings):
+    first, last = min(strings), max(strings)  # the two most different, in sort order
+    n = 0
+    while n < min(len(first), len(last)) and first[n] == last[n]:
+        n += 1
+    return first[:n]
+
+
 def gguf_variants(model):
     """Group a repo's .gguf files by quantization: [(label, patterns, bytes)], smallest first."""
     groups = {}
@@ -322,7 +346,7 @@ def gguf_variants(model):
         g["size"] += size
     # Drop the model name all versions share: "Qwen4-35B-A3B-Q4_K_M" -> "Q4_K_M".
     stems = [k for k, g in groups.items() if g["root"] and not k.lower().startswith("mmproj")]
-    prefix = os.path.commonprefix(stems) if len(stems) > 1 else ""
+    prefix = common_prefix(stems) if len(stems) > 1 else ""
     prefix = prefix[:max(prefix.rfind("-"), prefix.rfind(".")) + 1]
     variants = []
     for key, g in groups.items():
@@ -793,6 +817,208 @@ def teardown(ask_first=True):
     info(green("ok ") + "instance removed; nothing is left running.")
 
 
+# ------------------------------------------------------------------ list and download
+
+def open_archive():
+    saved = connect_saved_backend()
+    if not saved:
+        die("Nothing set up yet. Run ./archive first.")
+    bucket = tf_outputs().get("bucket")
+    if not bucket:
+        die("No archive bucket yet. Run ./archive first.")
+    return saved, Aws(saved["region"]), bucket
+
+
+def load_archive(aws, bucket):
+    """Every archived model version (its manifest), sorted by repo id."""
+    keys = aws("s3api", "list-objects-v2", "--bucket", bucket,
+               "--query", "Contents[?ends_with(Key, '_manifest.json')].Key", check=False) or []
+
+    def fetch(key):
+        text = aws("s3", "cp", "s3://%s/%s" % (bucket, key), "-", check=False, raw=True)
+        try:
+            return json.loads(text or "")
+        except ValueError:
+            warn("could not read %s" % key)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        manifests = [m for m in pool.map(fetch, keys) if m]
+    return sorted(manifests, key=lambda m: (m["repo_id"].lower(), m["archived_at"]))
+
+
+def manifest_model(manifest):
+    """A manifest in the shape the file helpers take."""
+    return {"id": manifest["repo_id"], "files": {f["path"]: f["size"] for f in manifest["files"]}}
+
+
+def print_archive(manifests, numbered=False):
+    if not manifests:
+        info("Nothing archived yet.")
+        return
+    width = max(len(m["repo_id"]) for m in manifests)
+    for i, m in enumerate(manifests, 1):
+        number = "%2d. " % i if numbered else ""
+        info("%s%-*s %10s  %-12s @ %s  %s" % (number, width, m["repo_id"], size_str(m["total_bytes"]),
+                                             m["storage_class"], m["commit_sha"][:10], dim(m["archived_at"][:10])))
+        versions = [v[0] for v in gguf_variants(manifest_model(m))]
+        if versions:
+            info("%s    %s" % (" " * len(number), dim("GGUF: " + ", ".join(versions))))
+
+
+def object_state(aws, bucket, key):
+    """ready (can be downloaded now), restoring (thaw requested) or frozen."""
+    head = aws("s3api", "head-object", "--bucket", bucket, "--key", key)
+    if head.get("StorageClass") not in ("GLACIER", "DEEP_ARCHIVE"):
+        return "ready"
+    restore = head.get("Restore") or ""
+    if 'ongoing-request="true"' in restore:
+        return "restoring"
+    return "ready" if 'ongoing-request="false"' in restore else "frozen"
+
+
+def file_states(aws, bucket, prefix, files):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        states = pool.map(lambda f: object_state(aws, bucket, "%s/%s" % (prefix, f["path"])), files)
+        return dict(zip((f["path"] for f in files), states))
+
+
+def request_restore(aws, bucket, prefix, frozen):
+    """Ask which thaw speed to use, show its cost, and request it for every frozen file."""
+    classes = {f["storage_class"] for f in frozen}
+    tiers = [(name, by_class) for name, by_class in RESTORE_TIERS if classes <= set(by_class)]
+    total = sum(f["size"] for f in frozen)
+    step("Thaw from %s" % " + ".join(sorted(classes)))
+    info("%d files (%s) are frozen. AWS first makes a temporary copy you can download, kept %d days."
+         % (len(frozen), size_str(total), RESTORE_DAYS))
+    options = []
+    for i, (name, by_class) in enumerate(tiers, 1):
+        cost = sum(f["size"] / 1e9 * by_class[f["storage_class"]][1] + by_class[f["storage_class"]][2] / 1000
+                   for f in frozen)
+        cost += total / 1e9 * STANDARD_GB_MONTH * RESTORE_DAYS / 30  # the temporary copy
+        when = " / ".join(sorted({by_class[c][0] for c in classes}))
+        options.append(name)
+        info("%d. %-9s ready in %-12s %s" % (i, name, when, about_money(cost)))
+    if "Expedited" in options:
+        info(dim("Expedited can be refused when AWS is busy; then pick another speed."))
+    choice = parse_numbers(ask("choose", "1"), len(options))
+    tier = options[(choice[0] if choice else 1) - 1]
+    request = json.dumps({"Days": RESTORE_DAYS, "GlacierJobParameters": {"Tier": tier}})
+
+    def restore(f):
+        aws("s3api", "restore-object", "--bucket", bucket, "--key", "%s/%s" % (prefix, f["path"]),
+            "--restore-request", request)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(restore, frozen))
+    info(green("ok ") + "thaw requested (%s) for %d files" % (tier, len(frozen)))
+
+
+def wait_for_restore(aws, bucket, prefix, files):
+    info("Checking every %d minutes; Ctrl-C to stop (the thaw continues, run ./archive download again)."
+         % (RESTORE_POLL_SECONDS // 60))
+    while True:
+        time.sleep(RESTORE_POLL_SECONDS)
+        states = file_states(aws, bucket, prefix, files)
+        left = [p for p, s in states.items() if s != "ready"]
+        if not left:
+            return
+        info(dim("%s  %d of %d files still thawing" % (datetime.now().strftime("%H:%M"), len(left), len(files))))
+
+
+def file_ok(path, entry):
+    """Check a downloaded file against the hash Hugging Face published (SHA-256, or git's SHA-1)."""
+    if entry.get("lfs_sha256"):
+        digest, expected = hashlib.sha256(), entry["lfs_sha256"]
+    elif entry.get("git_blob_id"):
+        digest, expected = hashlib.sha1(b"blob %d\0" % entry["size"]), entry["git_blob_id"]
+    else:
+        return True
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(8 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest() == expected
+
+
+def cmd_list():
+    saved, aws, bucket = open_archive()
+    step("Archive  s3://%s/  (%s)" % (bucket, saved["region"]))
+    print_archive(load_archive(aws, bucket))
+
+
+def cmd_download():
+    saved, aws, bucket = open_archive()
+    manifests = load_archive(aws, bucket)
+    step("Archived models")
+    print_archive(manifests, numbered=True)
+    if not manifests:
+        return
+    while True:
+        picked = parse_numbers(ask("which one (number)"), len(manifests))
+        if len(picked) == 1:
+            break
+        warn("Pick one number.")
+    manifest = manifests[picked[0] - 1]
+    prefix = "%s/%s" % (manifest["repo_id"], manifest["commit_sha"])
+
+    files = manifest["files"]
+    if len(gguf_variants(manifest_model(manifest))) > 1:
+        patterns = pick_gguf(manifest_model(manifest))
+        files = [f for f in files if matches(f["path"], patterns)]
+
+    dest = Path(os.path.expanduser(ask("download to", str(Path("downloads") / manifest["repo_id"]))))
+    if not dest.is_absolute():
+        dest = Path.cwd() / dest
+    todo = [f for f in files if not ((dest / f["path"]).is_file() and (dest / f["path"]).stat().st_size == f["size"])]
+    if len(todo) < len(files):
+        info(dim("%d files are already in %s and are skipped." % (len(files) - len(todo), dest)))
+    if not todo:
+        info(green("ok ") + "everything is already downloaded.")
+        return
+
+    states = file_states(aws, bucket, prefix, todo)
+    frozen = [f for f in todo if states[f["path"]] == "frozen"]
+    if frozen:
+        request_restore(aws, bucket, prefix, frozen)
+    thawing = [f for f in todo if states[f["path"]] != "ready"]
+    if thawing:
+        print()
+        info("%d files are thawing. You can leave and run %s again later; it picks up from here."
+             % (len(thawing), bold("./archive download")))
+        if not confirm("Wait here and download when they are ready?", default=False):
+            return
+        try:
+            wait_for_restore(aws, bucket, prefix, thawing)
+        except KeyboardInterrupt:
+            print()
+            info("Stopped waiting. The thaw continues in AWS; run ./archive download again later.")
+            return
+
+    total = sum(f["size"] for f in todo)
+    cost = total / 1e9 * EGRESS_GB + sum(f["size"] / 1e9 * INSTANT_RETRIEVAL_GB for f in todo
+                                          if f["storage_class"] == "GLACIER_IR")
+    step("Download")
+    info("%d files, %s, to %s" % (len(todo), bold(size_str(total)), dest))
+    info("Transfer out of AWS costs about %s (the first 100 GB each month are free)." % about_money(cost))
+    if not confirm("Download now?"):
+        return
+    bad = []
+    for i, f in enumerate(todo, 1):
+        target = dest / f["path"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        print("    [%d/%d] %s (%s)" % (i, len(todo), f["path"], size_str(f["size"])), flush=True)
+        r = subprocess.run(["aws", "s3", "cp", "s3://%s/%s/%s" % (bucket, prefix, f["path"]), str(target),
+                            "--region", aws.region, "--force-glacier-transfer"])
+        if r.returncode != 0:
+            die("Download of %s failed; run ./archive download again to resume." % f["path"])
+        if not file_ok(target, f):
+            bad.append(f["path"])
+            target.unlink()
+    if bad:
+        die("%d file(s) did not match their Hugging Face checksum and were deleted:\n      %s\n"
+            "    Run ./archive download again to retry them." % (len(bad), "\n      ".join(bad)))
+    print(green(bold("\n  Done.")) + " %s is in %s (checksums verified)\n" % (manifest["repo_id"], dest))
+
+
 # ------------------------------------------------------------------ commands
 
 def cmd_run():
@@ -897,18 +1123,7 @@ def cmd_status():
         die("No archive bucket yet. Run ./archive first.")
 
     step("Archive  s3://%s/  (%s)" % (bucket, saved["region"]))
-    keys = aws("s3api", "list-objects-v2", "--bucket", bucket,
-               "--query", "Contents[?ends_with(Key, '_manifest.json')].Key", check=False) or []
-    if not keys:
-        info("Nothing archived yet.")
-    for key in sorted(keys):
-        text = aws("s3", "cp", "s3://%s/%s" % (bucket, key), "-", check=False, raw=True)
-        try:
-            m = json.loads(text or "")
-            info("%-50s %10s  %-12s @ %s  %s" % (m["repo_id"], size_str(m["total_bytes"]), m["storage_class"],
-                                                 m["commit_sha"][:10], dim(m["archived_at"][:10])))
-        except (ValueError, KeyError):
-            info(key)
+    print_archive(load_archive(aws, bucket))
 
     instance_id = outputs.get("instance_id")
     state = instance_state(aws, instance_id)
@@ -934,7 +1149,8 @@ def cmd_teardown():
 
 def main():
     command = sys.argv[1] if len(sys.argv) > 1 else "run"
-    commands = {"run": cmd_run, "status": cmd_status, "teardown": cmd_teardown}
+    commands = {"run": cmd_run, "list": cmd_list, "download": cmd_download, "status": cmd_status,
+                "teardown": cmd_teardown}
     if command in ("-h", "--help", "help") or command not in commands:
         print(__doc__)
         sys.exit(0 if command in ("-h", "--help", "help") else 2)
