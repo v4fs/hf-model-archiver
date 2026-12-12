@@ -18,13 +18,11 @@ data "aws_subnets" "default" {
     name   = "default-for-az"
     values = ["true"]
   }
-  dynamic "filter" {
-    for_each = var.availability_zone == null ? [] : [var.availability_zone]
-    content {
-      name   = "availability-zone"
-      values = [filter.value]
-    }
-  }
+}
+
+data "aws_subnet" "default" {
+  for_each = toset(data.aws_subnets.default.ids)
+  id       = each.value
 }
 
 # ---------------------------------------------------------------- IAM
@@ -100,37 +98,40 @@ resource "aws_security_group" "archiver" {
 # ---------------------------------------------------------------- Instance
 
 locals {
-  user_data = templatefile("${path.module}/scripts/user_data.sh.tftpl", {
+  default_subnet_by_az = { for s in data.aws_subnet.default : s.availability_zone => s.id }
+
+  user_data = { for id, job in var.jobs : id => templatefile("${path.module}/scripts/user_data.sh.tftpl", {
     region             = var.region
     bucket             = aws_s3_bucket.archive.id
-    log_key            = "_logs/${var.run_id}.log"
+    log_key            = "_logs/${id}.log"
     hf_token_param     = var.hf_token_ssm_parameter
     shutdown_when_done = var.shutdown_when_done
     archive_py         = file("${path.module}/scripts/archive.py")
     config_json = jsonencode({
       bucket        = aws_s3_bucket.archive.id
-      result_key    = "_logs/${var.run_id}.result.json"
+      result_key    = "_logs/${id}.result.json"
       region        = var.region
-      storage_class = var.storage_class
-      models        = var.hf_models
+      storage_class = job.storage_class
+      models        = job.models
     })
-  })
+  }) }
 }
 
+# One instance per job. A job's settings never change after it starts, so later applies (which
+# add or remove other jobs) leave running instances alone, even if scripts/ changed meanwhile.
 resource "aws_instance" "archiver" {
-  count = var.create_instance ? 1 : 0
+  for_each = var.jobs
 
   ami                                  = data.aws_ssm_parameter.al2023_ami.value
-  instance_type                        = var.instance_type
-  subnet_id                            = data.aws_subnets.default.ids[0]
+  instance_type                        = each.value.instance_type
+  subnet_id                            = each.value.availability_zone == null ? data.aws_subnets.default.ids[0] : local.default_subnet_by_az[each.value.availability_zone]
   vpc_security_group_ids               = [aws_security_group.archiver.id]
   iam_instance_profile                 = aws_iam_instance_profile.archiver.name
   associate_public_ip_address          = true # default VPC has no NAT; needed for outbound internet
   instance_initiated_shutdown_behavior = "stop"
 
   # Gzipped (cloud-init unpacks it) to stay well under EC2's 16 KB user-data limit.
-  user_data_base64            = base64gzip(local.user_data)
-  user_data_replace_on_change = true # changing hf_models or run_id re-creates the instance and re-runs the job
+  user_data_base64 = base64gzip(local.user_data[each.key])
 
   metadata_options {
     http_tokens   = "required" # IMDSv2 only
@@ -139,24 +140,20 @@ resource "aws_instance" "archiver" {
 
   root_block_device {
     volume_type           = "gp3"
-    volume_size           = var.root_volume_gb
-    throughput            = var.root_volume_throughput
+    volume_size           = each.value.root_volume_gb
+    throughput            = each.value.root_volume_throughput
     encrypted             = true
     delete_on_termination = true
   }
 
   tags = {
-    Name  = var.name
-    RunId = var.run_id
+    Name  = "${var.name}-${each.key}"
+    RunId = each.key
   }
 
   lifecycle {
-    ignore_changes = [ami] # don't replace the box just because a newer AL2023 AMI was published
-
-    precondition {
-      condition     = length(var.hf_models) > 0
-      error_message = "hf_models is empty: list at least one model (or run ./archive)."
-    }
+    # Never replace a running job: not for a newer AMI, nor for edited scripts.
+    ignore_changes = [ami, user_data_base64]
   }
 
   depends_on = [aws_iam_role_policy.archiver, aws_iam_role_policy_attachment.ssm_core]

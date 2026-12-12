@@ -129,10 +129,15 @@ with `./archive status`.
 (answer **Y**). Only your archive is left.
 
 ```
-==> Result
+==> Result of job 20261212T101500Z
     ok Qwen/Qwen2.5-0.5B-Instruct  ->  s3://hf-archive-.../Qwen/Qwen2.5-0.5B-Instruct/7ae5576.../
-    Remove the EC2 instance now? The archive stays in S3. (Y/n):
+    Remove this job's server now? The archive stays in S3. (Y/n):
 ```
+
+**Several jobs at once.** Run `./archive` again while a job is running (e.g. in another
+terminal): the new job gets its own server and runs next to the others, each with its own
+network bandwidth. A model that a running job is already archiving is skipped, so two jobs
+never write the same model version.
 
 ---
 
@@ -143,8 +148,8 @@ with `./archive status`.
 | `./archive` | Archive more models, or more files of one (e.g. another GGUF version). Files already archived are skipped. |
 | `./archive list` | List what's archived, with the GGUF versions of each model. |
 | `./archive download` | Get a model back (thaws it first if needed). |
-| `./archive status` | List what's archived and follow a job that's still running. |
-| `./archive teardown` | Remove the temporary server if it's still there. Never touches the archive. |
+| `./archive status` | List what's archived and every job; follow a running one; show results and remove the servers of finished ones. |
+| `./archive teardown` | Remove the servers of finished jobs (asks before removing running ones). Never touches the archive. |
 
 ---
 
@@ -216,7 +221,7 @@ sequenceDiagram
 | Resource | Kept? |
 |---|---|
 | **S3 bucket** `hf-archive-…`: private, encrypted, versioned, HTTPS-only | Kept. Terraform cannot delete it while it has files in it. |
-| **EC2 server** `t3.small` or `c6in.large` in your default VPC: no SSH, no open ports | Only while a job runs |
+| **EC2 server** per job, `t3.small` or `c6in.large`, in your default VPC: no SSH, no open ports | Only while its job runs |
 | IAM role (read the token, write to the bucket) and security group (outbound only) | Kept, free |
 | SSM parameter `/hf-archive/hf_token` (encrypted) | Kept until you delete it |
 | **S3 bucket** `hf-archive-tfstate-<account>-<region>`: Terraform's state, private, encrypted, versioned, HTTPS-only | Kept, costs well under a cent |
@@ -262,7 +267,7 @@ Prices are for us-east-1.
 
 - **Your token** stays out of the code, Terraform files and command history. It is stored
   encrypted in AWS SSM, and only the archive server is allowed to read it.
-- **The server** has no SSH and no open inbound ports, and only exists during a run.
+- **The servers** have no SSH and no open inbound ports, and only exist while their job runs.
 - **The bucket** is private, blocks public access, accepts only encrypted connections and keeps
   old versions of every file.
 - **Terraform's state** (its record of what it created) is kept in its own bucket with the same
@@ -288,15 +293,18 @@ Terraform logs from each run are in `.archive-logs/`. The server's log and a per
 ## Using Terraform directly (advanced)
 
 The tool only writes `archive.auto.tfvars.json` and `backend.hcl` (plus a state bucket on first
-run) and runs Terraform, so you can do the same steps by hand:
+run) and runs Terraform, so you can do the same steps by hand. Jobs are the `jobs` map, keyed by
+run id; each entry gets its own server, and removing an entry removes its server. Before each
+change the tool reads the job list from the state in S3 (`terraform output jobs`), so a lost or
+stale local file never removes a running job; do the same if you edit by hand.
 
 ```sh
 read -rs HF_TOKEN && aws ssm put-parameter --region us-east-1 \
   --name /hf-archive/hf_token --type SecureString --value "$HF_TOKEN" --overwrite; unset HF_TOKEN
-cp terraform.tfvars.example terraform.tfvars      # list your models
+cp terraform.tfvars.example terraform.tfvars      # one job with your models
 cp backend.hcl.example backend.hcl                # where the state goes (bucket must exist)
 terraform init -backend-config=backend.hcl && terraform apply
-terraform apply -var create_instance=false        # remove the server afterwards
+terraform apply -var 'jobs={}'                    # remove every job's server afterwards
 ```
 
 Files: `archive` (the tool) · `*.tf` (AWS resources) · `scripts/user_data.sh.tftpl` (server

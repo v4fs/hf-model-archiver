@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Archive Hugging Face model weights to S3 (Glacier or Standard), interactively.
 
-  ./archive            choose models and run an archive job
+  ./archive            choose models and start an archive job (runs next to any other jobs)
   ./archive list       show what is archived (and which GGUF versions)
   ./archive download   get a model back: thaw it if needed, download, verify
-  ./archive status     show what is archived; follow a job that is still running
-  ./archive teardown   remove the EC2 instance (the archive bucket is always kept)
+  ./archive status     show the archive and every job; follow a running one, clean up finished ones
+  ./archive teardown   remove the servers of finished jobs (asks before touching running ones)
 
 Needs: python3, terraform, aws CLI with working credentials. No pip packages.
 """
 import concurrent.futures
+import contextlib
+import fcntl
 import fnmatch
 import getpass
 import glob
@@ -36,6 +38,7 @@ TOKEN_PARAM = "/hf-archive/hf_token"
 HF_URL = "https://huggingface.co"
 USER_AGENT = "hf-archive/1.0"
 POLL_SECONDS = 20
+ACTIVE_STATES = ("pending", "running", "unknown")  # unknown: AWS did not answer, so assume it runs
 
 # Terraform state lives in S3 (bucket per account+region), not in this folder.
 BACKEND_FILE = ROOT / "backend.hcl"
@@ -219,11 +222,6 @@ def tf_outputs():
         return {k: v.get("value") for k, v in json.loads(r.stdout or "{}").items()}
     except ValueError:
         return {}
-
-
-def tf_has_instance():
-    r = run(["terraform", "state", "list"], check=False)
-    return "aws_instance.archiver[0]" in r.stdout.split()
 
 
 def load_vars():
@@ -717,7 +715,7 @@ def pick_storage(total_bytes, current):
         if cls == current:
             default = i
         monthly = total_bytes / 1e9 * price
-        info("%d. %-27s ~%s/month   %s" % (i, label, money(monthly), dim(note)))
+        info("%d. %-27s %7s/month   %s" % (i, label, about_money(monthly), dim(note)))
     choice = parse_numbers(ask("choose", str(default)), len(STORAGE_CLASSES))
     return STORAGE_CLASSES[(choice[0] if choice else default) - 1]
 
@@ -782,11 +780,9 @@ def watch(aws, bucket, instance_id, run_id):
 
 def report(aws, bucket, run_id):
     """Show the per-model outcome the server wrote at the end of the job; returns the number failed."""
-    step("Result")
-    text = aws("s3", "cp", "s3://%s/%s" % (bucket, result_key(run_id)), "-", check=False, raw=True)
-    try:
-        results = json.loads(text or "")["models"]
-    except (ValueError, KeyError, TypeError):
+    step("Result of job %s" % run_id)
+    results = read_result(aws, bucket, run_id)
+    if results is None:
         info(red("x  ") + "the job did not finish, so nothing from it is confirmed.")
         info("   Its log: aws s3 cp s3://%s/_logs/%s.log -" % (bucket, run_id))
         return 1
@@ -800,21 +796,102 @@ def report(aws, bucket, run_id):
     return failed
 
 
-def teardown(ask_first=True):
-    if not tf_has_instance():
-        info("No instance to remove.")
+# ------------------------------------------------------------------ jobs
+
+@contextlib.contextmanager
+def jobs_lock():
+    """One ./archive at a time may change the job list (it is read, changed, then applied)."""
+    LOG_DIR.mkdir(exist_ok=True)
+    with open(LOG_DIR / ".jobs.lock", "w") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            info("Another ./archive is changing the jobs; waiting for it...")
+            fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+
+
+def apply_jobs(base, change, label):
+    """Apply a change to the job list. The list is read from the Terraform state in S3, never from
+    the local file, so a stale or lost local file can't make Terraform remove a running job."""
+    with jobs_lock():
+        jobs = tf_outputs().get("jobs") or {}
+        change(jobs)
+        save_vars(dict(base, jobs=jobs))
+        terraform(["apply", "-auto-approve"], label)
+    return tf_outputs()
+
+
+def job_states(aws, outputs):
+    """{run id: EC2 state} for every job; 'gone' if its instance no longer exists."""
+    jobs, instances = outputs.get("jobs") or {}, outputs.get("instances") or {}
+    pairs = []
+    if instances:
+        pairs = aws("ec2", "describe-instances", "--filters",
+                    "Name=instance-id,Values=" + ",".join(instances.values()),
+                    "--query", "Reservations[].Instances[].[InstanceId,State.Name]", check=False)
+    if pairs is None:
+        return {run_id: "unknown" for run_id in jobs}
+    by_instance = dict(pairs)
+    return {run_id: by_instance.get(instances.get(run_id), "gone") for run_id in jobs}
+
+
+def read_result(aws, bucket, run_id):
+    text = aws("s3", "cp", "s3://%s/%s" % (bucket, result_key(run_id)), "-", check=False, raw=True)
+    try:
+        return json.loads(text or "")["models"]
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def last_log_line(aws, bucket, run_id):
+    text = aws("s3", "cp", "s3://%s/_logs/%s.log" % (bucket, run_id), "-", check=False, raw=True) or ""
+    lines = text.strip().splitlines()
+    return lines[-1] if lines else "no log yet (setting up)"
+
+
+def describe_jobs(aws, bucket, outputs, states):
+    """Print one entry per job; returns the run ids in the order shown."""
+    jobs = outputs.get("jobs") or {}
+    step("Jobs")
+    if not jobs:
+        info("None.")
+        return []
+    ids = sorted(jobs)
+    for i, run_id in enumerate(ids, 1):
+        job, state = jobs[run_id], states[run_id]
+        label = "running" if state in ACTIVE_STATES else "finished"
+        info("%d. %s  %-10s %-8s %s" % (i, run_id, job["instance_type"], bold(label),
+                                       ", ".join(m["repo_id"] for m in job["models"])))
+        if state in ACTIVE_STATES:
+            detail = last_log_line(aws, bucket, run_id)
+        else:
+            results = read_result(aws, bucket, run_id)
+            failed = [r for r in results or [] if not r["ok"]]
+            detail = ("did not finish (no result)" if results is None
+                      else "%d ok, %d failed" % (len(results) - len(failed), len(failed)))
+        info("   " + dim(detail))
+    return ids
+
+
+def remove_servers(base, jobs, ids, ask=True):
+    """Remove these jobs' servers. Their logs, results and everything archived stay in S3."""
+    if not ids:
         return
-    values = load_vars()
-    if ask_first and not confirm("Remove the EC2 instance now? The archive stays in S3."):
-        disk_gb = values.get("root_volume_gb", 0)
-        info("Kept. Remove it later with %s; even stopped, its %d GB disk costs about %s/day."
+    what = "this job's server" if len(ids) == 1 else "the servers of these %d jobs" % len(ids)
+    if ask and not confirm("Remove %s now? The archive stays in S3." % what):
+        disk_gb = sum(jobs[i]["root_volume_gb"] for i in ids)
+        info("Kept. Remove later with %s; even stopped, %d GB of disk costs about %s/day."
              % (bold("./archive teardown"), disk_gb, money(disk_gb * GP3_GB_MONTH / 30)))
         return
-    values["create_instance"] = False
-    save_vars(values)
-    info("Removing the instance...")
-    terraform(["apply", "-auto-approve"], "Removing the instance")
-    info(green("ok ") + "instance removed; nothing is left running.")
+    info("Removing %s..." % what)
+
+    def drop(current):
+        for run_id in ids:
+            current.pop(run_id, None)
+
+    apply_jobs(base, drop, "Removing servers")
+    info(green("ok ") + "removed " + ", ".join(ids))
 
 
 # ------------------------------------------------------------------ list and download
@@ -1027,17 +1104,26 @@ def cmd_run():
     region = account["region"]
     aws = Aws(region)
     hf = HuggingFace(token_step(aws))
-    saved = load_vars()
+    base = {"region": region, "aws_account_id": account["id"]}
     outputs = tf_outputs()
     bucket = outputs.get("bucket")
-
-    if outputs.get("instance_id") and instance_state(aws, outputs["instance_id"]) in ("pending", "running"):
-        warn("A previous archive job may still be running (its instance is up).")
-        if not confirm("Replace it and start a new job?", default=False):
-            info("Follow it with %s instead." % bold("./archive status"))
-            return
+    existing = outputs.get("jobs") or {}
+    states = job_states(aws, outputs)
+    active = sorted(run_id for run_id, s in states.items() if s in ACTIVE_STATES)
+    finished = sorted(set(states) - set(active))
+    if active:
+        info("%d job(s) running (%s); this one will run next to them." % (len(active), ", ".join(active)))
 
     models = pick_models(hf)
+    # Two jobs on the same model version would both rewrite its manifest: one would lose files.
+    busy = {(m["repo_id"], m["revision"]): run_id for run_id in active for m in existing[run_id]["models"]}
+    for m in list(models):
+        if (m["id"], m["sha"]) in busy:
+            warn("%s is being archived by running job %s; skipped. Add it again once that job is done."
+                 % (m["id"], busy[(m["id"], m["sha"])]))
+            models.remove(m)
+    if not models:
+        return
     file_choice = pick_files(models)
 
     jobs = []
@@ -1056,7 +1142,8 @@ def cmd_run():
         return
 
     total = sum(j["size"] for j in todo)
-    storage_class, storage_label, price, _ = pick_storage(total, saved.get("storage_class"))
+    last_class = existing[max(existing)]["storage_class"] if existing else None
+    storage_class, storage_label, price, _ = pick_storage(total, last_class)
     largest = max(j["size"] for j in todo)
     disk_gb = max(20, int(math.ceil((largest / 1e9 * 1.1 + 8) / 10.0) * 10))
     server = pick_server(server_options(aws, total, disk_gb))
@@ -1076,36 +1163,43 @@ def cmd_run():
     info("Archive:   %s in %s, about %s/month" % (bold(size_str(total)), storage_label, money(total / 1e9 * price)))
     info("Temporary: %s server with a %d GB disk, about %s and %s in total, removed at the end"
          % (server["type"], disk_gb, duration_str(server["hours"]), about_money(server["cost"])))
+    cleanup = []
+    if finished:
+        info("Finished:  %d earlier job(s) still have a stopped server: %s" % (len(finished), ", ".join(finished)))
+        if confirm("Remove those servers in the same step? (their results stay in S3)"):
+            cleanup = finished
     if not confirm("Start?"):
         die("Cancelled. Nothing was created.")
 
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    saved.update({
-        "region": region,
-        "aws_account_id": account["id"],
-        "create_instance": True,
-        "run_id": run_id,
+    job = {
+        "models": [{"repo_id": j["repo_id"], "revision": j["revision"], "allow_patterns": j["allow_patterns"]}
+                   for j in todo],
         "storage_class": storage_class,
-        "root_volume_gb": disk_gb,
-        "root_volume_throughput": server["throughput"],
         "instance_type": server["type"],
         "availability_zone": server["zone"],
-        "hf_models": [{"repo_id": j["repo_id"], "revision": j["revision"], "allow_patterns": j["allow_patterns"]}
-                      for j in todo],
-    })
-    save_vars(saved)
+        "root_volume_gb": disk_gb,
+        "root_volume_throughput": server["throughput"],
+    }
+
+    def add(jobs):
+        if run_id in jobs:  # another ./archive started in the same second
+            raise CommandFailed("job id %s is taken; run ./archive again" % run_id)
+        for old in cleanup:
+            jobs.pop(old, None)
+        jobs[run_id] = job
 
     step("Creating AWS resources")
     info("S3 bucket (first run only), permissions and a temporary server, about 1-2 minutes...")
-    terraform(["apply", "-auto-approve"], "terraform apply")
-    outputs = tf_outputs()
+    outputs = apply_jobs(base, add, "terraform apply")
     bucket = outputs["bucket"]
-    info(green("ok ") + "bucket %s, instance %s" % (bold(bucket), outputs.get("instance_id")))
+    instance_id = outputs["instances"][run_id]
+    info(green("ok ") + "job %s on %s (bucket %s)" % (bold(run_id), instance_id, bucket))
 
-    watch(aws, bucket, outputs.get("instance_id"), run_id)
+    watch(aws, bucket, instance_id, run_id)
     failed = report(aws, bucket, run_id)
     print()
-    teardown()
+    remove_servers(base, outputs["jobs"], [run_id])
     if failed:
         die("%d model(s) failed. Fix the cause shown in the log and run ./archive again;"
             " files already archived are skipped." % failed)
@@ -1113,38 +1207,55 @@ def cmd_run():
 
 
 def cmd_status():
-    saved = connect_saved_backend()
-    if not saved:
-        die("Nothing set up yet. Run ./archive first.")
-    aws = Aws(saved["region"])
-    outputs = tf_outputs()
-    bucket = outputs.get("bucket")
-    if not bucket:
-        die("No archive bucket yet. Run ./archive first.")
-
+    saved, aws, bucket = open_archive()
+    base = {"region": saved["region"], "aws_account_id": saved["aws_account_id"]}
     step("Archive  s3://%s/  (%s)" % (bucket, saved["region"]))
     print_archive(load_archive(aws, bucket))
 
-    instance_id = outputs.get("instance_id")
-    state = instance_state(aws, instance_id)
-    step("Instance")
-    if not instance_id:
-        info("None (nothing is running).")
-        return
-    info("%s is %s" % (instance_id, bold(state)))
-    run_id = saved.get("run_id", "manual")
-    if state in ("pending", "running"):
-        watch(aws, bucket, instance_id, run_id)
-    report(aws, bucket, run_id)
-    print()
-    teardown()
+    outputs = tf_outputs()
+    states = job_states(aws, outputs)
+    ids = describe_jobs(aws, bucket, outputs, states)
+    active = [run_id for run_id in ids if states[run_id] in ACTIVE_STATES]
+    follow = None
+    if len(active) == 1:
+        follow = active[0]
+    elif active:
+        picked = parse_numbers(ask("follow which job (number, Enter for none)"), len(ids))
+        follow = ids[picked[0] - 1] if picked else None
+    if follow:
+        watch(aws, bucket, outputs["instances"][follow], follow)  # returns once the job is done
+        states = dict(job_states(aws, outputs), **{follow: "done"})  # its server stops a minute later
+
+    finished = [run_id for run_id in ids if states[run_id] not in ACTIVE_STATES]
+    for run_id in finished:
+        report(aws, bucket, run_id)
+    if finished:
+        print()
+        remove_servers(base, outputs["jobs"], finished)
 
 
 def cmd_teardown():
-    if not connect_saved_backend():
+    saved = connect_saved_backend()
+    if not saved:
         info("Nothing set up yet.")
         return
-    teardown(ask_first=False)
+    base = {"region": saved["region"], "aws_account_id": saved["aws_account_id"]}
+    aws = Aws(saved["region"])
+    outputs = tf_outputs()
+    states = job_states(aws, outputs)
+    if not states:
+        info("No servers to remove.")
+        return
+    ids = sorted(run_id for run_id, s in states.items() if s not in ACTIVE_STATES)
+    active = sorted(set(states) - set(ids))
+    if active:
+        warn("Still running: %s" % ", ".join(active))
+        if confirm("Remove those too? Their unfinished work is lost.", default=False):
+            ids += active
+    if not ids:
+        info("Nothing removed.")
+        return
+    remove_servers(base, outputs["jobs"], ids, ask=False)
 
 
 def main():

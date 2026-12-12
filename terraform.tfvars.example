@@ -1,16 +1,22 @@
-region         = "us-east-1"
-instance_type  = "t3.small"
-root_volume_gb = 100       # must fit the single largest model
-storage_class  = "GLACIER" # or "DEEP_ARCHIVE" (cheapest) / "GLACIER_IR" / "STANDARD"
+region = "us-east-1"
 
-hf_models = [
-  # Whole repo at the current "main" commit
-  { repo_id = "Qwen/Qwen2.5-0.5B-Instruct" },
+# One entry per job; each gets its own temporary instance. Remove an entry and apply to remove it.
+jobs = {
+  "2026-12-12-qwen" = {
+    storage_class  = "GLACIER" # or "DEEP_ARCHIVE" (cheapest) / "GLACIER_IR" / "STANDARD"
+    instance_type  = "t3.small"
+    root_volume_gb = 30 # must fit the job's single largest model
 
-  # Only the safetensors weights + config/tokenizer, pinned to a tag/branch/commit
-  {
-    repo_id        = "mistralai/Mistral-7B-Instruct-v0.3"
-    revision       = "main"
-    allow_patterns = ["*.safetensors", "*.json", "tokenizer*", "*.model", "*.txt", "*.md", "LICENSE*"]
-  },
-]
+    models = [
+      # Whole repo at the current "main" commit
+      { repo_id = "Qwen/Qwen2.5-0.5B-Instruct" },
+
+      # Only the safetensors weights + config/tokenizer, pinned to a tag/branch/commit
+      {
+        repo_id        = "mistralai/Mistral-7B-Instruct-v0.3"
+        revision       = "main"
+        allow_patterns = ["*.safetensors", "*.json", "tokenizer*", "*.model", "*.txt", "*.md", "LICENSE*"]
+      },
+    ]
+  }
+}
