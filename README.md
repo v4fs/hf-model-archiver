@@ -1,10 +1,26 @@
-# Hugging Face Model Archiver
+<p align="center">
+  <img src="assets/open-weights-eagle.svg" width="420" alt="Open Weights: a crayon eagle flying with a box marked OPEN WEIGHTS in its claws">
+</p>
 
-**Saves copies of Hugging Face models in your own AWS account, in cheap long-term storage
-(S3 Glacier, or regular S3 if you prefer).** You run one command, answer a few questions, and
-the tool does the rest.
+<h1 align="center">Hugging Face Model Archiver</h1>
+
+<p align="center">
+  <b>Let freedom ring. Keep your own copy of the weights.</b><br>
+  ☆ &nbsp; ★ &nbsp; ☆
+</p>
+
+Models come and go: repos get gated, renamed, pulled. Weights you have a copy of stay yours.
+
+**This tool saves copies of Hugging Face models in your own AWS account, in cheap long-term
+storage (S3 Glacier, or regular S3 if you prefer).** You run one command, answer a few
+questions, and the tool does the rest.
 
 ```mermaid
+---
+config:
+  look: handDrawn
+  theme: neutral
+---
 flowchart LR
     you([You]) -->|./archive| tool[archive tool<br/>on your computer]
     tool -->|creates a temporary server| ec2[EC2 server<br/>in your AWS]
@@ -15,7 +31,7 @@ flowchart LR
 
 A 7B model (~15 GB) costs about **$0.05 per month** to keep.
 
----
+<p align="center">☆ &nbsp; ★ &nbsp; ☆</p>
 
 ## Before you start (one time)
 
@@ -46,7 +62,7 @@ aws sts get-caller-identity    # shows the account you're logged in to
 Go to <https://huggingface.co/settings/tokens> and create a token with **Read** access.
 For gated models (Llama, Gemma, …), first open the model's page and accept its license.
 
----
+<p align="center">☆ &nbsp; ★ &nbsp; ☆</p>
 
 ## Start
 
@@ -55,8 +71,9 @@ For gated models (Llama, Gemma, …), first open the model's page and accept its
 ```
 
 That's it. The tool asks you questions; press **Enter** to accept the answer in `[brackets]`.
+Then the eagle flies off with the box.
 
----
+<p align="center">☆ &nbsp; ★ &nbsp; ☆</p>
 
 ## What you will see
 
@@ -139,7 +156,7 @@ terminal): the new job gets its own server and runs next to the others, each wit
 network bandwidth. A model that a running job is already archiving is skipped, so two jobs
 never write the same model version.
 
----
+<p align="center">☆ &nbsp; ★ &nbsp; ☆</p>
 
 ## Everyday commands
 
@@ -151,7 +168,7 @@ never write the same model version.
 | `./archive status` | List what's archived and every job; follow a running one; show results and remove the servers of finished ones. |
 | `./archive teardown` | Remove the servers of finished jobs (asks before removing running ones). Never touches the archive. |
 
----
+<p align="center">☆ &nbsp; ★ &nbsp; ☆</p>
 
 ## Getting a model back
 
@@ -180,7 +197,7 @@ Downloading out of AWS costs about $0.09/GB (the first 100 GB each month are fre
 shows the estimate before it starts. Existing files are reused only when their size and published checksum match. If an old
 manifest has no checksum for a file, the tool downloads it again and checks its size.
 
----
+<p align="center">☆ &nbsp; ★ &nbsp; ☆</p>
 
 # Details
 
@@ -189,6 +206,11 @@ Everything below is reference material; you don't need it to use the tool.
 ## How a run works
 
 ```mermaid
+---
+config:
+  look: handDrawn
+  theme: neutral
+---
 sequenceDiagram
     actor You
     participant T as ./archive<br/>(your computer)
@@ -312,3 +334,5 @@ terraform apply -var 'jobs={}'                    # remove every job's server af
 
 Files: `archive` (the tool) · `*.tf` (AWS resources) · `scripts/user_data.sh.tftpl` (server
 setup) · `scripts/archive.py` (download + upload job, runs on the server).
+
+<p align="center">☆ &nbsp; ★ &nbsp; ☆<br><b>Open weights, kept open.</b></p>
