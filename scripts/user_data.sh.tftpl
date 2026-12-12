@@ -18,7 +18,7 @@ trap 'bootstrap_failed $LINENO' ERR
 dnf install -y python3.11 python3.11-pip
 mkdir -p /opt/hf-archive /var/lib/hf-archive
 python3.11 -m venv /opt/hf-archive/venv
-/opt/hf-archive/venv/bin/pip install --quiet --upgrade pip "huggingface_hub>=0.30"
+/opt/hf-archive/venv/bin/pip install --quiet --upgrade pip "boto3>=1.36" "huggingface_hub>=0.30"
 
 # Bigger multipart chunks = far fewer (billed) PUT requests to Glacier.
 cat > /opt/hf-archive/aws-config <<'CFGEOF'
@@ -49,9 +49,17 @@ export HF_HUB_DISABLE_PROGRESS_BARS=1
 
 # Mirror the log to S3 every 30 s so progress is visible without logging in.
 upload_log() {
-  aws s3 cp "$LOG" 's3://${bucket}/${log_key}' --content-type text/plain --only-show-errors >/dev/null 2>&1 || true
+  aws s3 cp "$LOG" 's3://${bucket}/${log_key}' --content-type text/plain --only-show-errors >/dev/null 2>&1
 }
-( while sleep 30; do upload_log; done ) &
+(
+  uploaded=-1
+  while sleep 30; do
+    size=$(stat -c %s "$LOG")
+    if [[ "$size" != "$uploaded" ]] && upload_log; then
+      uploaded=$size
+    fi
+  done
+) &
 UPLOADER=$!
 
 echo "archive job starting"
@@ -67,7 +75,7 @@ echo "archive job finished with exit status $status"
 echo "stopping the instance in 1 minute (sudo shutdown -c to cancel)"
 %{ endif ~}
 sleep 1
-upload_log
+upload_log || echo "could not upload final log"
 %{ if shutdown_when_done ~}
 shutdown -h +1
 %{ endif ~}

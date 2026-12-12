@@ -202,13 +202,29 @@ class Aws:
             return r.stdout
         return json.loads(out) if out else None
 
+    def get_bytes(self, bucket, key, byte_range=None):
+        """Read a small object or byte range. An absent key returns None."""
+        args = ["aws", "s3api", "get-object", "--region", self.region, "--bucket", bucket, "--key", key]
+        if byte_range:
+            args += ["--range", byte_range]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "object"
+            result = run([*args, str(path)], check=False)
+            if result.returncode == 0:
+                return path.read_bytes()
+            if "(NoSuchKey)" in result.stderr:
+                return None
+            if byte_range and "(InvalidRange)" in result.stderr:
+                return b""
+            raise CommandFailed("Could not read s3://%s/%s: %s" % (bucket, key, result.stderr.strip()))
+
 
 def terraform(args, label):
     """Run terraform with output going to a log file; show the tail only if it fails."""
     LOG_DIR.mkdir(exist_ok=True)
     log = LOG_DIR / ("terraform-%s-%s.log" % (args[0], datetime.now().strftime("%Y%m%d-%H%M%S")))
     with open(log, "w") as fh:
-        r = subprocess.run(["terraform", *args, "-input=false", "-no-color"],
+        r = subprocess.run(["terraform", args[0], "-input=false", "-no-color", *args[1:]],
                            cwd=str(ROOT), stdout=fh, stderr=subprocess.STDOUT)
     if r.returncode != 0:
         tail = log.read_text().strip().splitlines()[-30:]
@@ -217,11 +233,11 @@ def terraform(args, label):
 
 
 def tf_outputs():
-    r = run(["terraform", "output", "-json"], check=False)
+    r = run(["terraform", "output", "-json"])
     try:
-        return {k: v.get("value") for k, v in json.loads(r.stdout or "{}").items()}
-    except ValueError:
-        return {}
+        return {k: v["value"] for k, v in json.loads(r.stdout).items()}
+    except (ValueError, AttributeError, TypeError, KeyError) as e:
+        raise CommandFailed("Could not read Terraform outputs: %s" % e) from e
 
 
 def load_vars():
@@ -732,11 +748,8 @@ def archived_files(aws, bucket, job):
     """Paths already in the archive of this model version (from its manifest); empty if none."""
     if not bucket:
         return set()
-    text = aws("s3", "cp", "s3://%s/%s" % (bucket, manifest_key(job)), "-", check=False, raw=True)
-    try:
-        return {f["path"] for f in json.loads(text or "")["files"]}
-    except (ValueError, KeyError, TypeError):
-        return set()
+    manifest = get_manifest(aws, bucket, manifest_key(job))
+    return {f["path"] for f in manifest["files"]} if manifest is not None else set()
 
 
 def instance_state(aws, instance_id):
@@ -753,20 +766,22 @@ def watch(aws, bucket, instance_id, run_id):
     info("The instance installs its tools first (~3 min), then downloads and uploads each model.")
     info(dim("Ctrl-C stops watching only; the job keeps running in AWS. Check back with ./archive status"))
     key = "_logs/%s.log" % run_id
-    printed, started, hinted = 0, time.time(), False
+    offset, started, hinted = 0, time.time(), False
     try:
         while True:
             state = instance_state(aws, instance_id)
-            text = aws("s3", "cp", "s3://%s/%s" % (bucket, key), "-", check=False, raw=True) or ""
-            lines = text.splitlines()
-            for line in lines[printed:]:
+            data = aws.get_bytes(bucket, key, "bytes=%d-" % offset) or b""
+            # Only consume complete lines. The snapshot can end mid-line or mid-character.
+            complete = data[:data.rfind(b"\n") + 1]
+            offset += len(complete)
+            lines = complete.decode("utf-8", errors="replace").splitlines()
+            for line in lines:
                 print("    " + dim("| ") + line)
-            printed = len(lines)
             if any(l.startswith(("archive job finished", "BOOTSTRAP FAILED")) for l in lines):
                 return
             if state in ("stopping", "stopped", "shutting-down", "terminated"):
                 return
-            if not lines and not hinted and time.time() - started > 15 * 60:
+            if not offset and not hinted and time.time() - started > 15 * 60:
                 warn("No log after 15 minutes; the instance may be stuck while setting up.")
                 warn("Check it in the EC2 console (Actions > Monitor > Get system log).")
                 hinted = True
@@ -812,14 +827,38 @@ def jobs_lock():
 
 
 def apply_jobs(base, change, label):
-    """Apply a change to the job list. The list is read from the Terraform state in S3, never from
-    the local file, so a stale or lost local file can't make Terraform remove a running job."""
-    with jobs_lock():
-        jobs = tf_outputs().get("jobs") or {}
+    # Terraform rejects a saved plan if state changes after planning. Check what
+    # changed before planning too, since another checkout has its own jobs_lock.
+    with jobs_lock(), tempfile.TemporaryDirectory() as tmp:
+        outputs = tf_outputs()
+        if outputs.get("instance_id"):
+            raise CommandFailed("A worker from the single-job version is still in state. "
+                                "Finish and tear down that job with the previous version first.")
+        previous = outputs.get("jobs", {})
+        jobs = previous.copy()
         change(jobs)
-        save_vars(dict(base, jobs=jobs))
-        terraform(["apply", "-auto-approve"], label)
-    return tf_outputs()
+        values = dict(base, jobs=jobs)
+        variables = Path(tmp) / "jobs.tfvars.json"
+        variables.write_text(json.dumps(values))
+        plan = str(Path(tmp) / "jobs.tfplan")
+        terraform(["plan", "-var-file=" + str(variables), "-out=" + plan], label)
+        planned = json.loads(run(["terraform", "show", "-json", plan]).stdout)
+        check_job_plan(planned, previous, jobs)
+        terraform(["apply", plan], label)
+        save_vars(values)
+        return tf_outputs()
+
+
+def check_job_plan(plan, previous, jobs):
+    before = plan["output_changes"]["jobs"].get("before")
+    if (before or {}) != previous:
+        raise CommandFailed("Another checkout changed the jobs. Run the command again.")
+    removed = previous.keys() - jobs.keys()
+    for resource in plan.get("resource_changes", []):
+        if resource["type"] == "aws_instance" and "delete" in resource["change"]["actions"]:
+            if resource.get("index") not in removed:
+                raise CommandFailed("Unexpected removal of %s. Check the Terraform state before continuing."
+                                    % resource["address"])
 
 
 def job_states(aws, outputs):
@@ -845,8 +884,8 @@ def read_result(aws, bucket, run_id):
 
 
 def last_log_line(aws, bucket, run_id):
-    text = aws("s3", "cp", "s3://%s/_logs/%s.log" % (bucket, run_id), "-", check=False, raw=True) or ""
-    lines = text.strip().splitlines()
+    tail = aws.get_bytes(bucket, "_logs/%s.log" % run_id, "bytes=-4096") or b""
+    lines = tail.decode("utf-8", errors="replace").strip().splitlines()
     return lines[-1] if lines else "no log yet (setting up)"
 
 
@@ -906,20 +945,36 @@ def open_archive():
     return saved, Aws(saved["region"]), bucket
 
 
-def load_archive(aws, bucket):
-    """Every archived model version (its manifest), sorted by repo id."""
-    keys = aws("s3api", "list-objects-v2", "--bucket", bucket,
-               "--query", "Contents[?ends_with(Key, '_manifest.json')].Key", check=False) or []
+def get_manifest(aws, bucket, key):
+    data = aws.get_bytes(bucket, key)
+    if data is None:
+        return None
+    try:
+        manifest = json.loads(data)
+        for entry in manifest["files"]:
+            entry.setdefault("storage_class", manifest["storage_class"])
+        return manifest
+    except (ValueError, KeyError, TypeError) as e:
+        raise CommandFailed("Invalid manifest at s3://%s/%s: %s" % (bucket, key, e)) from e
 
-    def fetch(key):
-        text = aws("s3", "cp", "s3://%s/%s" % (bucket, key), "-", check=False, raw=True)
-        try:
-            return json.loads(text or "")
-        except ValueError:
-            warn("could not read %s" % key)
+
+def load_archive(aws, bucket):
+    """Walk repo prefixes and fetch the exact marker without listing model files."""
+    def folders(prefix):
+        return aws("s3api", "list-objects-v2", "--bucket", bucket, "--prefix", prefix,
+                   "--delimiter", "/", "--query", "CommonPrefixes[].Prefix") or []
+
+    def keys(prefix):
+        for folder in folders(prefix):
+            name = folder.rstrip("/").rsplit("/", 1)[-1]
+            if prefix and re.fullmatch(r"[0-9a-f]{40}", name):
+                yield folder + "_manifest.json"
+            elif folder.count("/") < 3 and folder != "_logs/":
+                yield from keys(folder)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        manifests = [m for m in pool.map(fetch, keys) if m]
+        results = pool.map(lambda key: get_manifest(aws, bucket, key), keys(""))
+        manifests = [m for m in results if m is not None]
     return sorted(manifests, key=lambda m: (m["repo_id"].lower(), m["archived_at"]))
 
 
@@ -1004,6 +1059,8 @@ def wait_for_restore(aws, bucket, prefix, files):
 
 def file_ok(path, entry):
     """Check a downloaded file against the hash Hugging Face published (SHA-256, or git's SHA-1)."""
+    if not path.is_file() or path.stat().st_size != entry["size"]:
+        return False
     if entry.get("lfs_sha256"):
         digest, expected = hashlib.sha256(), entry["lfs_sha256"]
     elif entry.get("git_blob_id"):
@@ -1042,10 +1099,14 @@ def cmd_download():
         patterns = pick_gguf(manifest_model(manifest))
         files = [f for f in files if matches(f["path"], patterns)]
 
-    dest = Path(os.path.expanduser(ask("download to", str(Path("downloads") / manifest["repo_id"]))))
+    dest = Path(os.path.expanduser(ask("download to", str(Path("downloads") / prefix))))
     if not dest.is_absolute():
         dest = Path.cwd() / dest
-    todo = [f for f in files if not ((dest / f["path"]).is_file() and (dest / f["path"]).stat().st_size == f["size"])]
+    todo = []
+    for entry in files:
+        has_hash = entry.get("lfs_sha256") or entry.get("git_blob_id")
+        if not has_hash or not file_ok(dest / entry["path"], entry):
+            todo.append(entry)
     if len(todo) < len(files):
         info(dim("%d files are already in %s and are skipped." % (len(files) - len(todo), dest)))
     if not todo:
@@ -1093,7 +1154,7 @@ def cmd_download():
     if bad:
         die("%d file(s) did not match their Hugging Face checksum and were deleted:\n      %s\n"
             "    Run ./archive download again to retry them." % (len(bad), "\n      ".join(bad)))
-    print(green(bold("\n  Done.")) + " %s is in %s (checksums verified)\n" % (manifest["repo_id"], dest))
+    print(green(bold("\n  Done.")) + " %s is in %s\n" % (manifest["repo_id"], dest))
 
 
 # ------------------------------------------------------------------ commands
@@ -1185,6 +1246,12 @@ def cmd_run():
     def add(jobs):
         if run_id in jobs:  # another ./archive started in the same second
             raise CommandFailed("job id %s is taken; run ./archive again" % run_id)
+        selected = {(m["repo_id"], m["revision"]) for m in job["models"]}
+        for other_id in jobs.keys() - existing.keys():
+            for m in jobs[other_id]["models"]:
+                if (m["repo_id"], m["revision"]) in selected:
+                    raise CommandFailed("%s was just added to job %s. Run again after it finishes."
+                                        % (m["repo_id"], other_id))
         for old in cleanup:
             jobs.pop(old, None)
         jobs[run_id] = job

@@ -23,6 +23,8 @@ import threading
 import time
 from pathlib import Path
 
+import boto3
+from botocore.exceptions import ClientError
 from huggingface_hub import HfApi, snapshot_download
 
 WORK_DIR = Path("/var/lib/hf-archive")
@@ -39,14 +41,47 @@ def aws(*args, check=True, capture=False):
     return subprocess.run(["aws", *args], check=check, capture_output=capture, text=True)
 
 
-def read_manifest(bucket, key):
-    r = aws("s3", "cp", f"s3://{bucket}/{key}", "-", check=False, capture=True)
-    if r.returncode != 0:
-        return None
+def read_manifest(s3, bucket, key):
     try:
-        return json.loads(r.stdout)
-    except ValueError:
-        return None
+        obj = s3.get_object(Bucket=bucket, Key=key)
+    except s3.exceptions.NoSuchKey:
+        return None, None
+    with contextlib.closing(obj["Body"]) as body:
+        manifest = json.load(body)
+    for entry in manifest["files"]:
+        entry.setdefault("storage_class", manifest["storage_class"])
+    return manifest, obj["ETag"]
+
+
+def publish_manifest(s3, bucket, key, old, etag, update):
+    """Merge with the current manifest again if another worker publishes first."""
+    while True:
+        files = {f["path"]: f for f in old["files"]} if old else {}
+        for entry in update["files"]:
+            path = entry["path"]
+            if path in files and files[path]["storage_class"] != entry["storage_class"]:
+                # Overlapping uploads may have finished in a different order.
+                head = s3.head_object(Bucket=bucket, Key=key.rsplit("/", 1)[0] + "/" + path)
+                entry = dict(entry, storage_class=head.get("StorageClass", "STANDARD"))
+            files[path] = entry
+        merged = sorted(files.values(), key=lambda f: f["path"])
+        classes = {f["storage_class"] for f in merged}
+        patterns = update["allow_patterns"]
+        if old:
+            patterns = (sorted(set(old["allow_patterns"]) | set(patterns))
+                        if old["allow_patterns"] and patterns else None)
+        manifest = dict(update, files=merged, allow_patterns=patterns,
+                        storage_class=classes.pop() if len(classes) == 1 else "MIXED",
+                        total_bytes=sum(f["size"] for f in merged))
+        condition = {"IfMatch": etag} if etag else {"IfNoneMatch": "*"}
+        try:
+            s3.put_object(Bucket=bucket, Key=key, Body=json.dumps(manifest, indent=2).encode(),
+                          ContentType="application/json", **condition)
+            return
+        except ClientError as e:
+            if e.response["Error"]["Code"] not in ("PreconditionFailed", "ConditionalRequestConflict"):
+                raise
+            old, etag = read_manifest(s3, bucket, key)
 
 
 def dir_bytes(path):
@@ -118,7 +153,11 @@ def archive_model(api, cfg, model, token):
     if not wanted:
         raise RuntimeError("no files match allow_patterns")
 
-    old = read_manifest(bucket, f"{prefix}/{MANIFEST}")
+    if MANIFEST in wanted:
+        raise RuntimeError(f"{MANIFEST} is reserved for archive metadata")
+    s3 = boto3.client("s3", region_name=cfg["region"])
+    key = f"{prefix}/{MANIFEST}"
+    old, etag = read_manifest(s3, bucket, key)
     have = {f["path"] for f in old["files"]} if old else set()
     missing = [name for name in wanted if name not in have]
     if not missing:
@@ -176,32 +215,14 @@ def archive_model(api, cfg, model, token):
                 "--exclude", ".cache/*",
                 "--no-progress")
 
-        # Only missing files were downloaded, so the new ones never overlap the old ones.
-        all_files = sorted((old["files"] if old else []) + files, key=lambda f: f["path"])
-        classes = {f["storage_class"] for f in all_files}
-        if old is None:
-            merged_patterns = patterns
-        elif old["allow_patterns"] is None or patterns is None:
-            merged_patterns = None
-        else:
-            merged_patterns = sorted(set(old["allow_patterns"]) | set(patterns))
-        manifest = {
+        publish_manifest(s3, bucket, key, old, etag, {
             "repo_id": repo_id,
             "requested_revision": revision,
             "commit_sha": sha,
             "archived_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-            "storage_class": classes.pop() if len(classes) == 1 else "MIXED",
-            "allow_patterns": merged_patterns,
-            "total_bytes": sum(f["size"] for f in all_files),
-            "files": all_files,
-        }
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
-            json.dump(manifest, fh, indent=2)
-            manifest_path = fh.name
-        aws("s3", "cp", manifest_path, f"s3://{bucket}/{prefix}/{MANIFEST}",
-            "--storage-class", "STANDARD", "--content-type", "application/json",
-            "--only-show-errors")
-        os.unlink(manifest_path)
+            "allow_patterns": patterns,
+            "files": files,
+        })
         log(f"{tag}: done -> s3://{bucket}/{prefix}/")
         return prefix
     finally:

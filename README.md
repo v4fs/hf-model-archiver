@@ -160,7 +160,7 @@ never write the same model version.
 ```
 
 Pick a model (and, for GGUF repos, which versions), and where to put it (default
-`downloads/<org>/<model>/`, laid out like the Hugging Face repo, so you can load it directly).
+`downloads/<org>/<model>/<commit>/`, laid out like the Hugging Face repo, so you can load it directly).
 
 Glacier is cheap because files are "frozen". If yours are, the tool first asks AWS to thaw them
 and shows the choices:
@@ -177,8 +177,8 @@ also after an interrupted download. S3 Standard and Glacier Instant Retrieval fi
 right away.
 
 Downloading out of AWS costs about $0.09/GB (the first 100 GB each month are free); the tool
-shows the estimate before it starts. Every file is checked against the checksum Hugging Face
-published; a file that doesn't match is deleted and fetched again on the next run.
+shows the estimate before it starts. Existing files are reused only when their size and published checksum match. If an old
+manifest has no checksum for a file, the tool downloads it again and checks its size.
 
 ---
 
@@ -291,6 +291,9 @@ Terraform logs from each run are in `.archive-logs/`. The server's log and a per
 (`<run>.log`, `<run>.result.json`) are in the bucket under `_logs/`.
 
 ## Using Terraform directly (advanced)
+
+When upgrading from the single-job version, finish and tear down its worker using that version
+before starting a new job. The CLI checks for legacy workers before applying changes.
 
 The tool only writes `archive.auto.tfvars.json` and `backend.hcl` (plus a state bucket on first
 run) and runs Terraform, so you can do the same steps by hand. Jobs are the `jobs` map, keyed by
