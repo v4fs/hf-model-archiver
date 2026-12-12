@@ -29,6 +29,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+
+try:
+    import readline  # line editing and Up/Down history in input()
+except ImportError:  # not built into every Python
+    readline = None
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -113,13 +118,20 @@ def die(msg):
     sys.exit(1)
 
 
-def ask(prompt, default=""):
+def ask(prompt, default="", history=None):
+    """history: earlier answers to this question, recalled with Up/Down; the answer is added to it."""
+    if readline:
+        readline.clear_history()  # each question recalls only its own answers
+        for line in history or ():
+            readline.add_history(line)
     suffix = " [%s]" % default if default else ""
     try:
         value = input("    %s%s: " % (prompt, suffix)).strip()
     except EOFError:
         print()
         die("Cancelled.")
+    if history is not None and value and value not in history[-1:]:
+        history.append(value)
     return value or default
 
 
@@ -574,8 +586,9 @@ def fetch_models(hf, repo_ids):
 def pick_models(hf):
     step("Choose models")
     info("Type a search (e.g. %s) or an exact repo id (e.g. %s)." % (bold("llama 3.1 8b"), bold("Qwen/Qwen2.5-7B-Instruct")))
-    info("Press Enter on an empty line when you are done.")
+    info("Press Enter on an empty line when you are done. Up recalls an earlier search.")
     chosen = {}
+    searches = []
 
     def add(model):
         if model["id"] in chosen:
@@ -591,7 +604,7 @@ def pick_models(hf):
         print()
         if chosen:
             info(dim("selected: " + ", ".join(chosen)))
-        query = ask("search or repo id")
+        query = ask("search or repo id", history=searches)
         if not query:
             if chosen:
                 return list(chosen.values())
