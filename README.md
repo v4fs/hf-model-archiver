@@ -16,11 +16,6 @@ storage (S3 Glacier, or regular S3 if you prefer).** You run one command, answer
 questions, and the tool does the rest.
 
 ```mermaid
----
-config:
-  look: handDrawn
-  theme: neutral
----
 flowchart LR
     you([You]) -->|./archive| tool[archive tool<br/>on your computer]
     tool -->|creates a temporary server| ec2[EC2 server<br/>in your AWS]
@@ -206,11 +201,6 @@ Everything below is reference material; you don't need it to use the tool.
 ## How a run works
 
 ```mermaid
----
-config:
-  look: handDrawn
-  theme: neutral
----
 sequenceDiagram
     actor You
     participant T as ./archive<br/>(your computer)
