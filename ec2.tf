@@ -152,8 +152,10 @@ resource "aws_instance" "archiver" {
   }
 
   lifecycle {
-    # Never replace a running job: not for a newer AMI, nor for edited scripts.
-    ignore_changes = [ami, user_data_base64]
+    # Never replace a running job: not for a newer AMI, nor for edited scripts. A stopped
+    # instance has no public IP, so AWS then reports associate_public_ip_address as false;
+    # without ignoring it, every finished job's server would be planned for replacement.
+    ignore_changes = [ami, user_data_base64, associate_public_ip_address]
   }
 
   depends_on = [aws_iam_role_policy.archiver, aws_iam_role_policy_attachment.ssm_core]
